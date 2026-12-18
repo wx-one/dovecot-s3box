@@ -1,0 +1,59 @@
+name: Bug report
+description: Something in dovecot-s3box does not work as documented.
+labels: ["bug", "needs triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Questions and support
+        requests belong in [Discussions](https://github.com/wx-one/dovecot-s3box/discussions).
+
+        **Do not report security vulnerabilities here** - see the
+        [security policy](https://github.com/wx-one/dovecot-s3box/blob/main/SECURITY.md).
+  - type: input
+    id: version
+    attributes:
+      label: dovecot-s3box version
+      description: The release, image tag or commit you run.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Dovecot, CockroachDB and S3
+      description: For example Dovecot 2.4.5, CockroachDB v24.2 with 3 nodes, MinIO / Ceph RGW / AWS S3.
+    validations:
+      required: true
+  - type: dropdown
+    id: parts
+    attributes:
+      label: Affected parts
+      multiple: true
+      options:
+        - s3box mail storage
+        - fs-s3 driver
+        - s3box-notify
+        - s3box-janitor
+        - s3box-migrate (schema)
+        - Image / Kubernetes manifests
+        - Other
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to reproduce
+      description: The configuration (doveconf -n, without secrets) and the IMAP, LMTP or doveadm commands that reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Dovecot's log with mail_debug where it helps. Remove secrets and addresses before posting.
+      render: shell

@@ -1,0 +1,19 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - '*'
+
+  # the Dockerfile's base image. Pinned by hand, not seen by Dependabot: the
+  # metalang compiler (ci/meta-image), meta-db-migrate (ci/dbm.sh), Dovecot
+  # (DOVECOT_VERSION in the Dockerfile, the Makefile and ci.yml), CockroachDB
+  # (ci/services.sh) and MinIO (ci.yml).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

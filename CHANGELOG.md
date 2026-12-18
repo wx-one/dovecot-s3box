@@ -1,0 +1,37 @@
+# Changelog
+
+## 0.1.0
+
+The first release.
+
+### s3box, a mail storage
+
+- Messages are objects in S3, written once; mailboxes, UIDs, flags, keywords, modseqs and expunges are
+  rows in CockroachDB, changed in serializable transactions. Dovecot's index on each host is a cache of
+  those rows: any number of hosts serve the same mailbox at once, and losing a host or its disk loses
+  nothing.
+- Equal modseqs on every host, so CONDSTORE and QRESYNC work across hosts.
+- Mailboxes, subscriptions, ACLs (`acl_driver = s3box`), METADATA and other dicts (`dict s3box`) and
+  shared folders live in the database.
+- STATUS of a mailbox that is not open, and deliveries (LMTP, LDA, APPEND), do not build an index.
+- Index snapshots in S3: a host that built the index of a big mailbox leaves it for the next one.
+- Saves keep the UIDs dsync asks for, so `doveadm backup` moves users over with their UIDs.
+- Every database transaction is an event (`s3box_db_finished`) for Dovecot's metrics.
+
+### fs-s3, a lib-fs driver
+
+- Everything Dovecot puts through lib-fs can live in S3, above all the attachments of sdbox and mdbox
+  (`mail_ext_attachment`). Path-style and virtual-host addressing, AWS Signature V4.
+
+### Programs
+
+- `s3box-notify`: one per host; IDLE on one host hears of a change on another within milliseconds,
+  over UDP between the hosts, with the database polled for what gets lost.
+- `s3box-janitor`: old tombstones, orphaned rows and objects, index snapshots of mailboxes that are gone,
+  and mailboxes past 2³¹ UIDs given new ones.
+- `s3box-migrate`: the database schema.
+
+### Deployment
+
+- A Dockerfile for Dovecot 2.4.5 with all of the above, and Kubernetes manifests: identical Dovecot pods
+  with s3box-notify beside each, IMAP and LMTP services, the janitor as a CronJob.

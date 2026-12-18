@@ -1,0 +1,10 @@
+{
+  "dev": {
+    "driver": "cockroachdb",
+    "host": {"ENV": "S3BOX_DB_HOST", "default": "127.0.0.1"},
+    "port": {"ENV": "S3BOX_DB_PORT", "default": 26260},
+    "user": {"ENV": "S3BOX_DB_USER", "default": "root"},
+    "database": {"ENV": "S3BOX_DB_NAME", "default": "s3box"},
+    "sslmode": {"ENV": "S3BOX_DB_SSLMODE", "default": "disable"}
+  }
+}
