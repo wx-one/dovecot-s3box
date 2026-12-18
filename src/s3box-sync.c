@@ -642,20 +642,45 @@ static int catch_up(struct s3box_mailbox *mbox) {
   return sync_once(mbox);
 }
 
+/**
+ * A rebuild under the index's lock. Two sessions of one host that open a
+ * mailbox new to the host both find an index that is not its own; the reset
+ * of the second replaced the transaction log under the first, whose index
+ * was then broken. Now the second waits, and finds the index the first made.
+ */
+static int rebuild_locked(struct s3box_mailbox *mbox, bool always) {
+
+  struct mail_index *index = mbox->box.index;
+  int ret;
+
+  if (mail_index_lock_sync(index, "s3box rebuild") < 0) {
+    mailbox_set_index_error(&mbox->box);
+    return -1;
+  }
+
+  if (!always && mail_index_refresh(index) == 0 && index_is_ours(mbox))
+    ret = 0;
+  else
+    ret = s3box_rebuild(mbox);
+
+  mail_index_unlock(index, "s3box rebuild");
+  return ret;
+}
+
 int s3box_sync(struct s3box_mailbox *mbox, bool full) {
 
   int ret;
 
   mbox->rebuilt = 0;
 
-  if ((full || !index_is_ours(mbox)) && s3box_rebuild(mbox) < 0)
+  if ((full || !index_is_ours(mbox)) && rebuild_locked(mbox, full) < 0)
     return -1;
 
   ret = sync_once(mbox);
 
   if (ret == 0) {
     /* the index had drifted; the push it held is in the database already */
-    if (s3box_rebuild(mbox) < 0)
+    if (rebuild_locked(mbox, TRUE) < 0)
       return -1;
     ret = sync_once(mbox);
   }

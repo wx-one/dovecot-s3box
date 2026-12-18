@@ -9,6 +9,7 @@
 #include "lib.h"
 #include "ioloop.h"
 #include "str.h"
+#include "randgen.h"
 #include "settings.h"
 #include "mail-index-modseq.h"
 #include "mailbox-list-private.h"
@@ -49,6 +50,10 @@ int s3box_id_from_text(const char *text, guid_128_t id) {
       str_append_c(hex, *at);
 
   return guid_128_from_string(str_c(hex), id);
+}
+
+void s3box_guid_new(guid_128_t guid) {
+  random_fill(guid, GUID_128_SIZE);
 }
 
 const char *s3box_blob_path(const guid_128_t guid) {
@@ -390,7 +395,7 @@ static int s3box_mailbox_create(struct mailbox *box,
   if (update != NULL && !guid_128_is_empty(update->mailbox_guid))
     memcpy(id, update->mailbox_guid, sizeof id);
   else
-    guid_128_generate(id);
+    s3box_guid_new(id);
 
   s3box_id_to_text(id, id_text);
 

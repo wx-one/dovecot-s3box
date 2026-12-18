@@ -20,6 +20,7 @@
 #include "array.h"
 #include "buffer.h"
 #include "guid.h"
+#include "randgen.h"
 #include "istream.h"
 #include "ostream.h"
 #include "settings.h"
@@ -293,7 +294,8 @@ static void fs_s3_file_init(struct fs_file *_file, const char *path,
   if (mode == FS_OPEN_MODE_CREATE_UNIQUE_128) {
     guid_128_t guid;
 
-    guid_128_generate(guid);
+    random_fill(guid, sizeof guid); /* unique across hosts, unlike
+                                       guid_128_generate */
     file->file.path = p_strdup_printf(file->pool, "%s/%s", path,
                                       guid_128_to_string(guid));
   } else

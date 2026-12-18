@@ -171,8 +171,9 @@ int s3box_save_begin(struct mail_save_context *_ctx, struct istream *input) {
 
   /* always one of its own: the guid is the object's name, and a guid the
      caller brings is not known to be unique - mbox gives every message
-     without one the md5 of nothing, and fifty messages were one object */
-  guid_128_generate(ctx->guid);
+     without one the md5 of nothing, and fifty messages were one object;
+     and random, for Dovecot's own is only unique on one host */
+  s3box_guid_new(ctx->guid);
 
   if (mdata->received_date == (time_t)-1)
     mdata->received_date = ioloop_time;

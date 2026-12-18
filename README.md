@@ -377,9 +377,9 @@ The image has it as well, for CockroachDB and PostgreSQL alike:
 
 ```
 docker run --rm -e DATABASE_URL='postgresql://root@crdb:26257/s3box?sslmode=verify-full' \
-  ghcr.io/wx-one/dovecot-s3box:0.1.0 s3box-migrate up
+  ghcr.io/wx-one/dovecot-s3box:0.1.1 s3box-migrate up
 docker run --rm -e DATABASE_URL='postgresql://s3box@pg:5432/s3box?sslmode=verify-full' \
-  ghcr.io/wx-one/dovecot-s3box:0.1.0 s3box-migrate up
+  ghcr.io/wx-one/dovecot-s3box:0.1.1 s3box-migrate up
 ```
 
 Run it before a new version of the plugin goes out; `s3box-migrate status`

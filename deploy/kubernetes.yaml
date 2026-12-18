@@ -168,7 +168,7 @@ spec:
               app: s3box-dovecot
       initContainers:
         - name: migrate
-          image: ghcr.io/wx-one/dovecot-s3box:0.1.0
+          image: ghcr.io/wx-one/dovecot-s3box:0.1.1
           command: [/usr/local/bin/s3box-migrate, up]
           env:
             - name: DATABASE_URL
@@ -181,7 +181,7 @@ spec:
             requests: {cpu: 10m, memory: 32Mi}
       containers:
         - name: dovecot
-          image: ghcr.io/wx-one/dovecot-s3box:0.1.0
+          image: ghcr.io/wx-one/dovecot-s3box:0.1.1
           ports:
             - {name: imap, containerPort: 143}
             - {name: imaps, containerPort: 993}
@@ -204,7 +204,7 @@ spec:
         # IDLE hears of other pods' changes: datagrams between the pods,
         # the database polled for what got lost
         - name: notify
-          image: ghcr.io/wx-one/dovecot-s3box:0.1.0
+          image: ghcr.io/wx-one/dovecot-s3box:0.1.1
           command:
             - /usr/local/bin/s3box-notify
             - --dir=/run/s3box-notify
@@ -301,7 +301,7 @@ spec:
           restartPolicy: OnFailure
           containers:
             - name: janitor
-              image: ghcr.io/wx-one/dovecot-s3box:0.1.0
+              image: ghcr.io/wx-one/dovecot-s3box:0.1.1
               command: ["/usr/local/bin/s3box-janitor"]
               envFrom:
                 - secretRef: {name: s3box-janitor}

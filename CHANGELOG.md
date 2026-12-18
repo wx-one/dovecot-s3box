@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.1
+
+### Fixes
+
+- Messages and mailboxes get guids of 128 random bits. Dovecot's own are made of the time, the
+  process id and a hash of the hostname: Dovecot instances with the same hostname - containers
+  with `--network host` or a fixed hostname on one machine, pods with `hostNetwork` on one node,
+  cloned VMs - could make the same guid in the same microsecond, and one message overwrote the
+  other's object in S3. The Kubernetes deployment of `deploy/`, where every pod has a hostname of
+  its own, was not affected.
+- Two sessions on one host that open a mailbox new to that host no longer both rebuild its index:
+  the rebuild runs under the index's lock, and the second finds the index the first made. The
+  reset of the second had replaced the transaction log under the first (SERVERBUG on a user's
+  first login).
+- Listing mailboxes no longer drops a user's INBOX that another session is creating that moment.
+
+### Releases
+
+- Every release now carries the release tarball (the Dovecot modules, s3box-notify, s3box-janitor,
+  s3box-migrate, the licences) with its SHA-256, and CycloneDX 1.6 SBOMs of it and of the image;
+  the image has an SBOM attestation besides its build provenance and cosign signature. The base
+  image is pinned by digest.
+
 ## 0.1.0
 
 The first release.

@@ -86,7 +86,12 @@ int s3box_reconcile(struct mail_namespace *ns) {
     const char *name = mailbox_list_get_storage_name(ns->list, info->vname);
     bool known = FALSE;
 
-    if ((info->flags & (MAILBOX_NOSELECT | MAILBOX_NONEXISTENT)) == 0) {
+    /* never INBOX: it is made when it is first opened, its row with it -
+       another session may be making it this moment, and IMAP cannot delete
+       it anyway. Dropping it under that session broke its index. */
+    if ((info->flags & (MAILBOX_NOSELECT | MAILBOX_NONEXISTENT)) == 0 &&
+        !((ns->flags & NAMESPACE_FLAG_INBOX_USER) != 0 &&
+          strcmp(name, "INBOX") == 0)) {
 
       for (int row = 0; row < PQntuples(rows) && !known; ++row)
         known = strcmp(PQgetvalue(rows, row, 1), name) == 0;

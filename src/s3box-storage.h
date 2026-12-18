@@ -88,6 +88,11 @@ int s3box_id_from_text(const char *text, guid_128_t id);
 /** The object of a message: m/<32 hex digits>. */
 const char *s3box_blob_path(const guid_128_t guid);
 
+/** A guid unique across every host: all 128 bits random. Dovecot's own is
+    time, pid and a hash of the hostname - two containers with one hostname
+    and pids of their own made the same one, one message overwrote another. */
+void s3box_guid_new(guid_128_t guid);
+
 /** Whose mail a namespace holds: its owner, also when someone else looks. */
 const char *s3box_owner(struct mail_namespace *ns);
 

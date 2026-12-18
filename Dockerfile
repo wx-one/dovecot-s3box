@@ -10,7 +10,7 @@
 # plugin is only loaded by the Dovecot it was built for.
 
 ARG META_IMAGE=wxone/meta:82d7577@sha256:32c93a08e39770177de57c507b200cbeaa0edd8fe49b9ab9a76fb0ff70df495e
-ARG UBUNTU=ubuntu:24.04
+ARG UBUNTU=ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 ARG DOVECOT_VERSION=2.4.5
 
 FROM ${META_IMAGE} AS meta
