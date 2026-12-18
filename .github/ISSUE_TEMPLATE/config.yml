@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and discussions
+    url: https://github.com/wx-one/dovecot-s3box/discussions
+    about: Ask questions and share ideas in GitHub Discussions.
+  - name: Security vulnerabilities
+    url: https://github.com/wx-one/dovecot-s3box/blob/main/SECURITY.md
+    about: Please report security issues privately as described in the security policy, not as a public issue.

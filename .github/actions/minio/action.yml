@@ -1,0 +1,57 @@
+# MinIO and its client mc, built from source, in an image of their own:
+# MinIO no longer publishes images or binaries, and its repositories are
+# archived. Cached by release, so they are built once. The image is
+# minio:ci, run by ci/services.sh as dms3-minio; the tests call mc in it.
+name: minio
+description: a MinIO image minio:ci, with mc, built from source
+inputs:
+  release:
+    description: the MinIO release tag
+    required: true
+  mc-release:
+    description: the mc release tag
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: minio and mc (cached by release)
+      id: cache
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: minio-bin
+        key: minio-${{ runner.os }}-${{ inputs.release }}-${{ inputs.mc-release }}
+
+    - if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      with:
+        go-version: '1.24'
+        cache: false
+
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        RELEASE: ${{ inputs.release }}
+        MC_RELEASE: ${{ inputs.mc-release }}
+      run: |
+        set -eu
+        # again while GitHub cannot be reached, for a minute
+        clone() {
+          for try in 1 2 3 4 5 6; do
+            git clone -q --depth 1 --branch "$1" "$2" "$3" && return 0
+            rm -rf "$3"; sleep 10
+          done
+          return 1
+        }
+        mkdir -p minio-bin
+        clone "$RELEASE" https://github.com/minio/minio minio-src
+        (cd minio-src && CGO_ENABLED=0 go build -trimpath -o ../minio-bin/minio .)
+        clone "$MC_RELEASE" https://github.com/minio/mc mc-src
+        (cd mc-src && CGO_ENABLED=0 go build -trimpath -o ../minio-bin/mc .)
+        rm -rf minio-src mc-src
+
+    - shell: bash
+      run: |
+        set -eu
+        printf '%s\n' 'FROM ubuntu:24.04' 'COPY minio mc /usr/bin/' \
+          'ENTRYPOINT ["/usr/bin/minio"]' > minio-bin/Dockerfile
+        docker build -q -t minio:ci minio-bin

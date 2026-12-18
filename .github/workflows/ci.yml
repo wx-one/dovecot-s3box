@@ -1,0 +1,155 @@
+# Builds and tests dovecot-s3box on every push to main and every pull
+# request:
+#
+#   test    the modules and programs, built with the metalang compiler of
+#           ci/meta-image against a Dovecot built from source (make dovecot),
+#           then the suites against a CockroachDB and a MinIO in Docker:
+#           test/run.sh (fs-s3), test/s3box.sh (two hosts on one mailbox),
+#           test/migrate.sh (a Maildir moved over with dsync); then
+#           test/s3box.sh once more, on PostgreSQL
+#   image   the image from the Dockerfile, with a look at what is in it
+#
+# Nothing is pushed here. release.yml calls this workflow for a tag.
+#
+# metalang is not open source yet (see NOTICE). Its repository publishes the
+# compiler, binary and headers, as the image wxone/meta, and this only uses
+# it: copied out to /opt/meta - see .github/actions/meta. Which one, by tag
+# and digest, is in ci/meta-image.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  DOVECOT_VERSION: 2.4.5
+  MINIO_RELEASE: RELEASE.2025-09-07T16-13-09Z
+  MC_RELEASE: RELEASE.2025-08-13T08-35-41Z
+
+jobs:
+  test:
+    name: Build and test
+    # metalang lowers against the headers of the compiler its image was built
+    # with: ubuntu:24.04, so the runner is ubuntu-24.04 and uses its gcc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - id: pin
+        run: |
+          image=$(cat ci/meta-image)
+          if ! [[ "$image" =~ ^[a-z0-9./_-]+(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::ci/meta-image must be <repository>[:<tag>]@sha256:<digest>"
+            exit 1
+          fi
+          echo "image=$image" >>"$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/meta
+        with:
+          image: ${{ steps.pin.outputs.image }}
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config autoconf automake libtool gettext autopoint \
+            bison flex wget python3 libssl-dev zlib1g-dev libcurl4-openssl-dev \
+            libpq-dev >/dev/null
+
+      - name: Dovecot (cached by version)
+        id: dovecot
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .deps/dovecot
+          key: dovecot-${{ runner.os }}-${{ env.DOVECOT_VERSION }}
+
+      - name: Build Dovecot
+        if: steps.dovecot.outputs.cache-hit != 'true'
+        run: make dovecot DOVECOT_VERSION="$DOVECOT_VERSION"
+
+      - name: meta-db-migrate
+        run: sudo ci/dbm.sh /opt/dbm
+
+      - name: Build
+        env:
+          CPATH: /usr/include/postgresql
+        run: |
+          make DBM=/opt/dbm/opt/meta-db-migrate DBM_META_ROOT=/opt/dbm/opt/meta
+          make install
+
+      - uses: ./.github/actions/minio
+        with:
+          release: ${{ env.MINIO_RELEASE }}
+          mc-release: ${{ env.MC_RELEASE }}
+
+      - name: CockroachDB and MinIO
+        run: ci/services.sh minio:ci
+
+      - name: fs-s3
+        run: test/run.sh
+
+      - name: s3box
+        run: test/s3box.sh
+
+      - name: dsync onto s3box
+        run: test/migrate.sh
+
+      - name: PostgreSQL
+        run: ci/postgres.sh
+
+      - name: s3box on PostgreSQL
+        env:
+          S3BOX_DB: host=127.0.0.1 port=25432 user=postgres dbname=s3box sslmode=disable
+          SQL: docker exec dms3-pg psql -U postgres -d s3box -At -c
+        run: test/s3box.sh
+
+      - name: What the build and the services said
+        if: failure()
+        run: |
+          for log in build/*.log; do
+            [ -f "$log" ] || continue
+            echo "::group::$log"; cat "$log"; echo "::endgroup::"
+          done
+          docker logs dms3-crdb 2>&1 | tail -50 || true
+          docker logs dms3-minio 2>&1 | tail -50 || true
+          docker logs dms3-pg 2>&1 | tail -50 || true
+
+  image:
+    name: Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          docker build -q --build-arg META_IMAGE="$(cat ci/meta-image)" \
+            -t dovecot-s3box:ci .
+
+      - name: What is in it
+        run: |
+          docker run --rm dovecot-s3box:ci sh -c '
+            set -e
+            doveconf -d > /dev/null
+            ls /usr/local/lib/dovecot/lib20_s3box_plugin.so /usr/local/lib/dovecot/libfs_s3.so
+            s3box-notify --help 2>&1 | head -1
+            s3box-janitor --help 2>&1 | head -1
+            s3box-migrate --help 2>&1 | head -1
+            ls /usr/share/doc/dovecot-s3box'

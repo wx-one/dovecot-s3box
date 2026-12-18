@@ -1,0 +1,307 @@
+# s3box on Kubernetes: any number of Dovecot pods, all alike, in front of one
+# CockroachDB and one bucket. A pod keeps nothing that matters: its index is
+# a cache (emptyDir), and any pod serves any user.
+#
+#   kubectl -n mail create secret generic s3box \
+#     --from-file=s3box.conf=./s3box.conf \
+#     --from-file=users=./users
+#   kubectl -n mail create secret tls s3box-tls --cert=... --key=...
+#   kubectl -n mail apply -f deploy/kubernetes.yaml
+#
+# s3box.conf, the part of the configuration that is secret:
+#
+#   s3box_db = host=crdb-public port=26257 dbname=s3box user=mail sslmode=verify-full sslrootcert=/etc/dovecot-secret/ca.crt ...
+#   s3box {
+#     fs s3 {
+#       fs_s3_url = https://s3.example.com
+#       fs_s3_bucket = mail
+#       fs_s3_access_key = ...
+#       fs_s3_secret_key = ...
+#     }
+#   }
+#
+# users: a passwd-file (user:{SCHEME}hash::::::) - or replace the passdb and
+# userdb below with what you authenticate against.
+#
+# The janitor reads the same database and bucket from the environment, the
+# secret s3box-janitor:
+#
+#   kubectl -n mail create secret generic s3box-janitor \
+#     --from-literal=S3BOX_DB='host=... dbname=s3box ...' \
+#     --from-literal=S3BOX_S3_URL=https://s3.example.com \
+#     --from-literal=S3BOX_S3_BUCKET=mail \
+#     --from-literal=S3BOX_S3_ACCESS_KEY=... \
+#     --from-literal=S3BOX_S3_SECRET_KEY=...
+#   kubectl create secret generic s3box-notify \
+#     --from-literal=secret="$(openssl rand -hex 32)"
+#
+# The schema: every pod runs s3box-migrate up before Dovecot starts (the
+# init container). Its database lock lets one pod migrate while the others
+# wait and then find nothing to do; a rollout of a new version migrates
+# before the first new pod serves. It connects as a user that may change
+# the schema, Dovecot as one that need not:
+#
+#   kubectl -n mail create secret generic s3box-migrate \
+#     --from-literal=DATABASE_URL='postgresql://migrate@crdb-public:26257/s3box?sslmode=verify-full&sslrootcert=...'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: s3box-dovecot
+data:
+  dovecot.conf: |
+    dovecot_config_version = 2.4.0
+    dovecot_storage_version = 2.4.0
+
+    protocols = imap lmtp
+    log_path = /dev/stderr
+
+    mail_uid = vmail
+    mail_gid = vmail
+    first_valid_uid = 5000
+
+    ssl = required
+    ssl_server_cert_file = /etc/dovecot-tls/tls.crt
+    ssl_server_key_file = /etc/dovecot-tls/tls.key
+
+    passdb passwd-file {
+      passwd_file_path = /etc/dovecot-secret/users
+    }
+    userdb passwd-file {
+      passwd_file_path = /etc/dovecot-secret/users
+      fields {
+        uid = vmail
+        gid = vmail
+        home = /var/lib/s3box/%{user}
+      }
+    }
+
+    mail_plugins {
+      s3box = yes
+    }
+    mail_driver = s3box
+    mail_path = %{home}/index        # a cache: may be lost any time
+    s3box_notify_dir = /run/s3box-notify
+
+    namespace inbox {
+      inbox = yes
+      separator = /
+      mailbox Drafts {
+        special_use = \Drafts
+        auto = subscribe
+      }
+      mailbox Sent {
+        special_use = \Sent
+        auto = subscribe
+      }
+      mailbox Trash {
+        special_use = \Trash
+        auto = subscribe
+      }
+      mailbox Junk {
+        special_use = \Junk
+        auto = subscribe
+      }
+    }
+
+    mail_attribute {
+      dict s3box {
+      }
+    }
+
+    service imap-login {
+      inet_listener imap {
+        port = 143
+      }
+      inet_listener imaps {
+        port = 993
+        ssl = yes
+      }
+    }
+    service lmtp {
+      inet_listener lmtp {
+        port = 24
+      }
+    }
+
+    # every database transaction, by what it was; /metrics on 9900
+    metric s3box_db {
+      filter = event=s3box_db_finished
+      group_by what {
+      }
+    }
+    metric s3box_index_rebuilt {
+      filter = event=s3box_index_rebuilt
+    }
+    service stats {
+      inet_listener http {
+        port = 9900
+      }
+    }
+
+    !include /etc/dovecot-secret/s3box.conf
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: s3box-dovecot
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: s3box-dovecot
+  template:
+    metadata:
+      labels:
+        app: s3box-dovecot
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9900"
+    spec:
+      terminationGracePeriodSeconds: 90
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: s3box-dovecot
+      initContainers:
+        - name: migrate
+          image: ghcr.io/wx-one/dovecot-s3box:0.1.0
+          command: [/usr/local/bin/s3box-migrate, up]
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef: {name: s3box-migrate, key: DATABASE_URL}
+          securityContext:
+            runAsUser: 5000
+            runAsGroup: 5000
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+      containers:
+        - name: dovecot
+          image: ghcr.io/wx-one/dovecot-s3box:0.1.0
+          ports:
+            - {name: imap, containerPort: 143}
+            - {name: imaps, containerPort: 993}
+            - {name: lmtp, containerPort: 24}
+            - {name: metrics, containerPort: 9900}
+          readinessProbe:
+            tcpSocket: {port: 143}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: 143}
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+          volumeMounts:
+            - {name: config, mountPath: /etc/dovecot}
+            - {name: secret, mountPath: /etc/dovecot-secret, readOnly: true}
+            - {name: tls, mountPath: /etc/dovecot-tls, readOnly: true}
+            - {name: index, mountPath: /var/lib/s3box}
+            - {name: notify, mountPath: /run/s3box-notify}
+        # IDLE hears of other pods' changes: datagrams between the pods,
+        # the database polled for what got lost
+        - name: notify
+          image: ghcr.io/wx-one/dovecot-s3box:0.1.0
+          command:
+            - /usr/local/bin/s3box-notify
+            - --dir=/run/s3box-notify
+            - --port=24250
+            - --peers=s3box-notify:24250
+            - --secret-file=/etc/s3box-notify/secret
+          ports:
+            - {name: notify, containerPort: 24250, protocol: UDP}
+          securityContext:
+            runAsUser: 5000
+            runAsGroup: 5000
+          env:
+            - name: S3BOX_DB
+              valueFrom:
+                secretKeyRef: {name: s3box-janitor, key: S3BOX_DB}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+          volumeMounts:
+            - {name: notify, mountPath: /run/s3box-notify}
+            - {name: notify-secret, mountPath: /etc/s3box-notify, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: s3box-dovecot}
+        - name: secret
+          secret: {secretName: s3box}
+        - name: tls
+          secret: {secretName: s3box-tls}
+        - name: index
+          emptyDir: {}
+        - name: notify
+          emptyDir: {medium: Memory}
+        - name: notify-secret
+          secret: {secretName: s3box-notify}
+---
+# every pod's address, for the notify containers to find each other
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3box-notify
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: s3box-dovecot
+  ports:
+    - {name: notify, port: 24250, protocol: UDP}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: s3box-dovecot
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: s3box-dovecot
+---
+# IMAP for clients: any pod will do
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3box-imap
+spec:
+  type: LoadBalancer
+  selector:
+    app: s3box-dovecot
+  ports:
+    - {name: imap, port: 143, targetPort: 143}
+    - {name: imaps, port: 993, targetPort: 993}
+---
+# LMTP for the MX: any pod will do
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3box-lmtp
+spec:
+  selector:
+    app: s3box-dovecot
+  ports:
+    - {name: lmtp, port: 24, targetPort: 24}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: s3box-janitor
+spec:
+  schedule: "17 3 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: janitor
+              image: ghcr.io/wx-one/dovecot-s3box:0.1.0
+              command: ["/usr/local/bin/s3box-janitor"]
+              envFrom:
+                - secretRef: {name: s3box-janitor}

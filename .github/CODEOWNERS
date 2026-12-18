@@ -1,0 +1,8 @@
+# Changes to how dovecot-s3box is built, released and deployed need the
+# review of its maintainer: the workflows, the build scripts, the image and
+# the manifests. So do the database migrations, which run on every cluster.
+/.github/ @wzrdtales
+/ci/ @wzrdtales
+/Dockerfile @wzrdtales
+/deploy/ @wzrdtales
+/db/ @wzrdtales

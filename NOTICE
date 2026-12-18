@@ -1,0 +1,30 @@
+dovecot-s3box
+Copyright (c) 2026 WizardTales GmbH and the dovecot-s3box contributors
+
+dovecot-s3box is licensed under the European Union Public Licence v. 1.2
+(EUPL-1.2), see LICENSE.
+
+dovecot-s3box is a plugin for Dovecot (https://github.com/dovecot/core) and
+is built against Dovecot's headers. Dovecot is Copyright (c) the Dovecot
+authors and licensed under the GNU Lesser General Public License v2.1, parts
+of it under the MIT license; the image built from the Dockerfile contains
+Dovecot, and its licence files are in /usr/share/doc/dovecot-s3box/dovecot.
+dovecot-s3box contains no code copied from Dovecot.
+
+dovecot-s3box is written in metalang, the programming language WizardTales
+writes all of its software in, and compiled with the metalang compiler.
+metalang is not open source yet: it is developed rapidly, and we keep the
+freedom to change it until others depend on it. It is planned to be
+open-sourced in Q2-Q3 2027. Until then its compiler and runtime are published
+as the container image docker.io/wxone/meta; the version dovecot-s3box is
+built with is pinned by digest in ci/meta-image. The metalang runtime is
+linked into the modules and programs.
+
+s3box-migrate is built with meta-db-migrate
+(https://github.com/db-migrate/meta-db-migrate), Copyright (c) 2026 Tobias
+Gurtzick, licensed under the MIT license, from its release (ci/dbm.sh).
+
+Dovecot is a registered trademark of Open-Xchange AG. CockroachDB is a
+trademark of Cockroach Labs, Inc. Amazon S3 is a trademark of Amazon.com,
+Inc. or its affiliates. dovecot-s3box is not affiliated with, endorsed by or
+sponsored by any of them.
