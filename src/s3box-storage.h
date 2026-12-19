@@ -70,6 +70,9 @@ struct s3box_mailbox {
 
   /* the index came from a snapshot; rows pulled on top of it since */
   bool from_snapshot;
+  /* the index was rebuilt or came from a snapshot: its own modseq count
+     may be past the database's, which the next sync looks at once */
+  bool lift_pending;
   unsigned int pulled;
   /* messages in the last rebuild, 0 when the last sync was none */
   unsigned int rebuilt;

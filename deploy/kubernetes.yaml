@@ -122,6 +122,13 @@ data:
       inet_listener lmtp {
         port = 24
       }
+      restart_request_count = 1000
+    }
+    # a process serves one connection after another, keeping its database
+    # connection and its connections to S3: Dovecot CE's default of a new
+    # process for every connection opens new ones on every login
+    service imap {
+      restart_request_count = 1000
     }
 
     # every database transaction, by what it was; /metrics on 9900
@@ -159,6 +166,11 @@ spec:
         prometheus.io/port: "9900"
     spec:
       terminationGracePeriodSeconds: 90
+      # connections to S3 and the database: all of the ports for them
+      securityContext:
+        sysctls:
+          - name: net.ipv4.ip_local_port_range
+            value: "1024 65000"
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname

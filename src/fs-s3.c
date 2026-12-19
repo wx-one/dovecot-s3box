@@ -29,6 +29,7 @@
 #include "fs-api-private.h"
 
 #include <meta_s3.h>
+#include <meta_text.h>
 
 #include "fs-s3-settings.h"
 #include "host.h"
@@ -162,18 +163,19 @@ typedef struct {
 static void metaHeader(fetch_call_t *call, const char *key,
                        const char *value) {
 
+  static const char head[] = "x-amz-meta-";
   char name[256];
+  size_t at = sizeof head - 1;
   string_t *escaped = t_str_new(64);
 
-  snprintf(name, sizeof name, "x-amz-meta-");
+  memcpy(name, head, at);
 
-  for (const char *c = key; *c && strlen(name) < sizeof name - 1; ++c) {
-    size_t at = strlen(name);
-    name[at] = isalnum((unsigned char)*c) || *c == '-' || *c == '_'
-                   ? (char)tolower((unsigned char)*c)
-                   : '-';
-    name[at + 1] = '\0';
-  }
+  for (const char *c = key; *c && at < sizeof name - 1; ++c)
+    name[at++] = isalnum((unsigned char)*c) || *c in {'-', '_'}
+                     ? (char)tolower((unsigned char)*c)
+                     : '-';
+
+  name[at] = '\0';
 
   for (const unsigned char *c = (const unsigned char *)value; *c; ++c) {
     if (*c >= 0x21 && *c <= 0x7e && *c != '%')
@@ -194,11 +196,14 @@ static void *s3Call(void *raw) {
 
     char escaped[META_S3_ESCAPED];
     char source[META_S3_ESCAPED + META_S3_BUCKET + 2];
+    const char *bucket = op->store->bucketName;
+    const char *key = escaped;
 
     if (meta_s3Escape(op->copyFrom, 1, escaped, sizeof escaped) != 0)
       call.broke = 1;
 
-    snprintf(source, sizeof source, "/%s/%s", op->store->bucketName, escaped);
+    text_t named = TEXT`/${bucket}/${key}`;
+    named.into(source, sizeof source);
     call = call.header("x-amz-copy-source", source).bytes("", 0);
   }
 
@@ -232,8 +237,12 @@ static void *s3Call(void *raw) {
   return NULL;
 }
 
-/** One call, run to its end on a private ioloop. */
-static void runOp(s3Op_t *op) { dms3Run(s3Call, op, op->method); }
+/** One call, run to its end on a private ioloop: the answer, the caller's
+    to release. */
+static fetch_answer_t runOp(s3Op_t *op) {
+  dms3Run(s3Call, op, op->method);
+  return op->answer;
+}
 
 static int errnoFor(const fetch_answer_t *answer) {
 
@@ -378,36 +387,30 @@ static void learnMeta(struct s3_fs_file *file, fetch_answer_t *answer) {
 static int lookup(struct s3_fs_file *file) {
 
   struct s3_fs *fs = container_of(file->file.fs, struct s3_fs, fs);
-  s3Op_t op;
 
   if (file->known)
     return file->missing ? -1 : 0;
 
-  i_zero(&op);
-  op.store = &fs->store;
-  op.method = "HEAD";
-  op.key = file->key;
-  runOp(&op);
+  s3Op_t op = {.store = &fs->store, .method = "HEAD", .key = file->key};
+  fetch_answer_t answer = runOp(&op);
 
-  if (op.answer.status == 404) {
+  defer answer.release();
+
+  if (answer.status == 404) {
     file->known = TRUE;
     file->missing = TRUE;
     fs_set_error(file->file.event, ENOENT, "S3 object %s does not exist",
                  file->key);
-    op.answer.release();
     return -1;
   }
 
-  if (!op.answer.ok) {
-    failedOp(file->file.event, "HEAD", file->key, &op.answer);
-    op.answer.release();
+  if (!answer.ok) {
+    failedOp(file->file.event, "HEAD", file->key, &answer);
     return -1;
   }
 
-  learnHead(file, &op.answer);
-  learnMeta(file, &op.answer);
-  op.answer.release();
-
+  learnHead(file, &answer);
+  learnMeta(file, &answer);
   return 0;
 }
 
@@ -425,43 +428,36 @@ static struct istream *fs_s3_read_stream(struct fs_file *_file,
   struct s3_fs_file *file = container_of(_file, struct s3_fs_file, file);
   struct s3_fs *fs = container_of(_file->fs, struct s3_fs, fs);
   struct istream *input;
-  s3Op_t op;
+  s3Op_t op = {.store = &fs->store, .method = "GET", .key = file->key};
+  fetch_answer_t answer = runOp(&op);
 
-  i_zero(&op);
-  op.store = &fs->store;
-  op.method = "GET";
-  op.key = file->key;
-  runOp(&op);
+  defer answer.release();
 
-  if (!op.answer.ok) {
+  if (!answer.ok) {
 
-    if (op.answer.status == 404) {
+    if (answer.status == 404) {
       file->known = TRUE;
       file->missing = TRUE;
       fs_set_error(_file->event, ENOENT, "S3 object %s does not exist",
                    file->key);
     } else
-      failedOp(_file->event, "GET", file->key, &op.answer);
-
-    op.answer.release();
+      failedOp(_file->event, "GET", file->key, &answer);
 
     input = i_stream_create_error_str(errno, "%s", fs_file_last_error(_file));
     i_stream_set_name(input, file->key);
     return input;
   }
 
-  learnHead(file, &op.answer);
-  learnMeta(file, &op.answer);
+  learnHead(file, &answer);
+  learnMeta(file, &answer);
 
   /* the body is handed over rather than copied, and freed with the stream */
-  input = i_stream_create_from_data(op.answer.body != NULL ? op.answer.body : "",
-                                    op.answer.length);
+  input = i_stream_create_from_data(answer.body ?: "", answer.length);
 
-  if (op.answer.body != NULL)
-    i_stream_add_destroy_callback(input, freeBody, op.answer.body);
+  if (answer.body != NULL)
+    i_stream_add_destroy_callback(input, freeBody, answer.body);
 
-  op.answer.body = NULL;
-  op.answer.release();
+  answer.body = NULL;
 
   i_stream_set_name(input, file->key);
   return input;
@@ -496,8 +492,6 @@ static int fs_s3_write_stream_finish(struct fs_file *_file, bool success) {
 
   struct s3_fs_file *file = container_of(_file, struct s3_fs_file, file);
   struct s3_fs *fs = container_of(_file->fs, struct s3_fs, fs);
-  s3Op_t op;
-  int result;
 
   o_stream_destroy(&_file->output);
 
@@ -506,29 +500,26 @@ static int fs_s3_write_stream_finish(struct fs_file *_file, bool success) {
 
   renameIfAsked(file);
 
-  i_zero(&op);
-  op.store = &fs->store;
-  op.method = "PUT";
-  op.key = file->key;
-  op.body = file->writeBuffer->data;
-  op.length = file->writeBuffer->used;
-  op.metadata = &_file->metadata;
-  runOp(&op);
+  s3Op_t op = {.store = &fs->store,
+               .method = "PUT",
+               .key = file->key,
+               .body = file->writeBuffer->data,
+               .length = file->writeBuffer->used,
+               .metadata = &_file->metadata};
+  fetch_answer_t answer = runOp(&op);
 
-  if (op.answer.ok) {
-    file->known = TRUE;
-    file->missing = FALSE;
-    file->size = file->writeBuffer->used;
-    file->mtime = time(NULL);
-    result = 1;
-  } else {
-    failedOp(_file->event, "PUT", file->key, &op.answer);
-    result = -1;
+  defer answer.release();
+
+  if (!answer.ok) {
+    failedOp(_file->event, "PUT", file->key, &answer);
+    return -1;
   }
 
-  op.answer.release();
-
-  return result;
+  file->known = TRUE;
+  file->missing = FALSE;
+  file->size = file->writeBuffer->used;
+  file->mtime = time(NULL);
+  return 1;
 }
 
 static int fs_s3_get_metadata(struct fs_file *_file,
@@ -576,85 +567,67 @@ static int fs_s3_copy(struct fs_file *_src, struct fs_file *_dest) {
   struct s3_fs_file *src = container_of(_src, struct s3_fs_file, file);
   struct s3_fs_file *dest = container_of(_dest, struct s3_fs_file, file);
   struct s3_fs *fs = container_of(_dest->fs, struct s3_fs, fs);
-  s3Op_t op;
-  int result;
-
-  i_zero(&op);
-  op.store = &fs->store;
-  op.method = "PUT";
-  op.key = dest->key;
-  op.copyFrom = src->key;
-
   /* metadata set on the destination replaces the source's; else it is kept */
-  if (_dest->metadata_changed)
-    op.metadata = &_dest->metadata;
+  s3Op_t op = {.store = &fs->store,
+               .method = "PUT",
+               .key = dest->key,
+               .copyFrom = src->key,
+               .metadata = _dest->metadata_changed ? &_dest->metadata : NULL};
+  fetch_answer_t answer = runOp(&op);
 
-  runOp(&op);
+  defer answer.release();
 
-  if (op.answer.ok) {
-    dest->known = FALSE;
-    result = 0;
-  } else {
-    failedOp(_dest->event, "COPY", src->key, &op.answer);
-    result = -1;
+  if (!answer.ok) {
+    failedOp(_dest->event, "COPY", src->key, &answer);
+    return -1;
   }
 
-  op.answer.release();
-
-  return result;
+  dest->known = FALSE;
+  return 0;
 }
 
 static int fs_s3_rename(struct fs_file *_src, struct fs_file *_dest) {
 
   struct s3_fs_file *src = container_of(_src, struct s3_fs_file, file);
   struct s3_fs *fs = container_of(_src->fs, struct s3_fs, fs);
-  s3Op_t op;
-  int result = 0;
 
   if (fs_s3_copy(_src, _dest) < 0)
     return -1;
 
-  i_zero(&op);
-  op.store = &fs->store;
-  op.method = "DELETE";
-  op.key = src->key;
-  runOp(&op);
+  s3Op_t op = {.store = &fs->store, .method = "DELETE", .key = src->key};
+  fetch_answer_t answer = runOp(&op);
 
-  if (!op.answer.ok && op.answer.status != 404) {
-    failedOp(_src->event, "DELETE", src->key, &op.answer);
-    result = -1;
-  }
+  defer answer.release();
 
-  op.answer.release();
   src->known = FALSE;
 
-  return result;
+  if (!answer.ok && answer.status != 404) {
+    failedOp(_src->event, "DELETE", src->key, &answer);
+    return -1;
+  }
+
+  return 0;
 }
 
 static int fs_s3_delete(struct fs_file *_file) {
 
   struct s3_fs_file *file = container_of(_file, struct s3_fs_file, file);
   struct s3_fs *fs = container_of(_file->fs, struct s3_fs, fs);
-  s3Op_t op;
-  int result = 0;
+  s3Op_t op = {.store = &fs->store, .method = "DELETE", .key = file->key};
+  fetch_answer_t answer = runOp(&op);
 
-  i_zero(&op);
-  op.store = &fs->store;
-  op.method = "DELETE";
-  op.key = file->key;
-  runOp(&op);
+  defer answer.release();
 
-  /* S3 answers 204 for a key that was never there; so does this */
-  if (!op.answer.ok && op.answer.status != 404) {
-    failedOp(_file->event, "DELETE", file->key, &op.answer);
-    result = -1;
-  }
-
-  op.answer.release();
   file->known = TRUE;
   file->missing = TRUE;
 
-  return result;
+  /* S3 answers 204 for a key that was never there; so does this */
+  if (!answer.ok && answer.status != 404) {
+    failedOp(_file->event, "DELETE", file->key, &answer);
+    return -1;
+  }
+
+  return 0;
 }
 
 /* ---------------------------------------------------------- listing */
@@ -673,20 +646,20 @@ typedef struct {
 static void *s3ListAll(void *raw) {
 
   s3ListOp_t *op = raw;
-  char *after = NULL;
+  /* S3's keys are at most 1024 bytes */
+  char after[1025] = "";
   size_t skip = strlen(op->prefix);
 
   for (;;) {
 
-    s3_page_t page = op->store->list(op->prefix, "/", after);
+    s3_page_t page = op->store->list(op->prefix, "/", after[0] ? after : NULL);
 
-    free(after);
-    after = NULL;
+    defer page.release();
 
     if (!page.ok) {
+      text_t why = TEXT`${page.why}`;
+      why.into(op->why, sizeof op->why);
       op->status = page.failed ? -1 : page.status;
-      snprintf(op->why, sizeof op->why, "%s", page.why);
-      page.release();
       return NULL;
     }
 
@@ -713,16 +686,13 @@ static void *s3ListAll(void *raw) {
       }
     }
 
-    if (page.truncated && page.next != NULL)
-      after = strdup(page.next);
-
-    page.release();
-
-    if (after == NULL)
+    if (!page.truncated || page.next == NULL)
       break;
+
+    text_t next = TEXT`${page.next}`;
+    next.into(after, sizeof after);
   }
 
-  free(after);
   op->status = 200;
   return NULL;
 }
@@ -741,7 +711,6 @@ static void fs_s3_iter_init(struct fs_iter *_iter, const char *path,
 
   struct s3_fs_iter *iter = container_of(_iter, struct s3_fs_iter, iter);
   struct s3_fs *fs = container_of(_iter->fs, struct s3_fs, fs);
-  s3ListOp_t op;
   const char *prefix = p_strconcat(iter->pool, fs->prefix, path, NULL);
 
   /* a directory is everything below "<path>/" */
@@ -750,12 +719,11 @@ static void fs_s3_iter_init(struct fs_iter *_iter, const char *path,
 
   p_array_init(&iter->names, iter->pool, 32);
 
-  i_zero(&op);
-  op.store = &fs->store;
-  op.prefix = prefix;
-  op.dirs = (flags & FS_ITER_FLAG_DIRS) != 0;
-  op.pool = iter->pool;
-  op.names = &iter->names;
+  s3ListOp_t op = {.store = &fs->store,
+                   .prefix = prefix,
+                   .dirs = (flags & FS_ITER_FLAG_DIRS) != 0,
+                   .pool = iter->pool,
+                   .names = &iter->names};
 
   dms3Run(s3ListAll, &op, "LIST");
 

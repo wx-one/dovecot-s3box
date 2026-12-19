@@ -347,7 +347,8 @@ commit never came (a crash between the two) stays in the bucket.
 ```
 S3BOX_DB='host=... dbname=s3box' S3BOX_S3_URL=https://s3.example.com \
 S3BOX_S3_BUCKET=mail S3BOX_S3_ACCESS_KEY=... S3BOX_S3_SECRET_KEY=... \
-  build/s3box-janitor [--dry-run] [--tombstone-days 30] [--grace-hours 24]
+  build/s3box-janitor [--dry-run] [--tombstone-days 30] [--grace-hours 24] \
+                      [--workers 8]
 ```
 
 Tombstones older than `--tombstone-days` go, and their mailbox remembers the
@@ -355,7 +356,8 @@ newest modseq removed: an index that last synced before that compares
 itself with the database whole instead of trusting what it missed. Blob
 rows nothing points at go with their objects, and objects under `m/` with no
 blob row go once they are older than `--grace-hours`. Index snapshots of
-mailboxes that are gone go too.
+mailboxes that are gone go too. Tombstones are removed by `--workers`
+connections at once, one mailbox per transaction each.
 
 UIDs are 32 bits and IMAP never gives one out twice in a uid_validity. A
 mailbox past half of them – 2³¹, a billion saves – the janitor makes again:
@@ -418,6 +420,25 @@ before Dovecot starts, so a rollout migrates before the first new pod
 serves; it connects with a user of its own that may change the schema
 (Secret `s3box-migrate`), Dovecot with one that need not. Secrets (database, S3 keys, users) come from
 Secrets; the file says which.
+
+### Many logins
+
+Dovecot CE starts a process for every IMAP connection, and each opens its
+own connection to the database and to S3; a closed one keeps its port for a
+minute (TIME_WAIT). Three hundred logins a second on one host used up the
+28 000 ports Linux has for them by default, and S3 could not be reached for
+seconds. So:
+
+- `service imap { restart_request_count = 1000 }` (and the same for
+  `lmtp`): a process serves one connection after another and keeps its
+  connections. `deploy/kubernetes.yaml` has it.
+- `net.ipv4.ip_local_port_range = 1024 65000` - a safe sysctl in Kubernetes,
+  set in the pod's `securityContext` there.
+- `net.ipv4.tcp_tw_reuse = 1` lets a new connection take the port of one in
+  TIME_WAIT; in Kubernetes the kubelet has to allow it
+  (`--allowed-unsafe-sysctls`).
+
+Every host has ports of its own: in Kubernetes every pod has its own address.
 
 ### How far it goes
 

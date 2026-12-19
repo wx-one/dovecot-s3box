@@ -232,6 +232,7 @@ static int s3box_rebuild(struct s3box_mailbox *mbox) {
 
   mbox->rebuilt = rebuilt;
   mbox->from_snapshot = FALSE;
+  mbox->lift_pending = TRUE;
   mbox->pulled = 0;
 
   e_debug(event_create_passthrough(box->event)
@@ -692,8 +693,14 @@ int s3box_sync(struct s3box_mailbox *mbox, bool full) {
     return -1;
   }
 
-  if (ret > 0)
+  /* only an index just rebuilt or from a snapshot. Past the database's
+     count is otherwise what any session's STORE leaves until its sync: a
+     lift after every sync rewrote every row of the mailbox on every change,
+     and every other host then pulled them all again */
+  if (ret > 0 && mbox->lift_pending) {
+    mbox->lift_pending = FALSE;
     ret = catch_up(mbox);
+  }
 
   if (ret > 0)
     s3box_snapshot_consider(mbox, mbox->rebuilt > 0, mbox->rebuilt);

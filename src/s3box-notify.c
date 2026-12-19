@@ -34,6 +34,7 @@
  */
 #include <meta_pg.h>
 #include <meta_tasks.h>
+#include <meta_text.h>
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -48,7 +49,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -64,12 +64,19 @@
 #define DRAIN 256
 #define MAX_PEERS 256
 
-typedef char boxid_t[37];
+/** A mailbox id, as the database writes it. */
+typedef struct {
+  char text[37];
+} boxid_t;
+
+typedef boxid_t[] boxids_t;
 
 typedef struct {
   boxid_t id;
   long long modseq; /* -1: the mailbox is gone */
 } seen_t;
+
+typedef seen_t[] seens_t;
 
 typedef struct {
   const char *db;
@@ -81,14 +88,14 @@ typedef struct {
   unsigned char secret[256];
   size_t secretLength;
 
-  int local, udp, family, events;
+  int local, udp, family;
   struct sockaddr_storage peer[MAX_PEERS];
   socklen_t peerLength[MAX_PEERS];
   int peerCount;
 
   PGconn *conn;
-  seen_t *seen;
-  size_t seenCount;
+  /* the last look at the database, sorted by id */
+  seens_t seen;
 
   long received, sent, touched, polls;
 } notify_t;
@@ -96,31 +103,41 @@ typedef struct {
 /* ------------------------------------------------------------------ ids */
 
 /** A mailbox id as the database writes it, and nothing a path could abuse. */
-static int isId(const char *text, size_t length) {
+static bool isId(const char *text, size_t length) {
 
   if (length != 36)
-    return 0;
+    return false;
 
   for (size_t i = 0; i < length; ++i) {
     char c = text[i];
-    int dash = i == 8 || i == 13 || i == 18 || i == 23;
-    if (dash ? c != '-'
-             : !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
-      return 0;
+    if (i in {8, 13, 18, 23} ? c != '-'
+                              : !((c >= '0' && c <= '9') ||
+                                  (c >= 'a' && c <= 'f')))
+      return false;
   }
 
-  return 1;
+  return true;
 }
 
+/* boxid_t and seen_t both start with the id's text */
 static int byId(const void *a, const void *b) {
   return strcmp((const char *)a, (const char *)b);
+}
+
+/** `dir/name` into `path`: false when it does not fit. */
+static bool pathOf(char *path, size_t room, const char *dir,
+                   const char *name) {
+
+  text_t joined = TEXT`${dir}/${name}`;
+
+  return joined.into(path, room) < room;
 }
 
 /* ---------------------------------------------------------------- files */
 
 typedef struct {
   const notify_t *n;
-  boxid_t *ids;
+  const boxid_t *ids;
   size_t count;
   long touched;
 } touch_t;
@@ -129,13 +146,12 @@ typedef struct {
 static int touchOne(const char *dir, const char *name) {
 
   char path[4096];
-  int fd;
 
-  if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path)
+  if (!pathOf(path, sizeof path, dir, name))
     return 0;
 
   /* only one that is there: a session waits on it */
-  fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW);
+  int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW);
 
   if (fd < 0)
     return 0;
@@ -149,10 +165,10 @@ static void touchWork(void *raw) {
   touch_t *t = raw;
 
   for (size_t i = 0; i < t->count; ++i)
-    t->touched += touchOne(t->n->dir, t->ids[i]);
+    t->touched += touchOne(t->n->dir, t->ids[i].text);
 }
 
-static void touchIds(notify_t *n, boxid_t *ids, size_t count) {
+static void touchIds(notify_t *n, const boxid_t *ids, size_t count) {
 
   touch_t t = {.n = n, .ids = ids, .count = count};
 
@@ -165,10 +181,9 @@ static void touchIds(notify_t *n, boxid_t *ids, size_t count) {
 
 typedef struct {
   const notify_t *n;
-  int sweep;
-  boxid_t *ids;
-  size_t count, capacity;
-  int failed;
+  bool sweep;
+  boxids_t ids;
+  bool failed;
 } listing_t;
 
 /** The mailboxes there are files of; the old files gone when sweeping. */
@@ -180,42 +195,35 @@ static void listWork(void *raw) {
   struct dirent *entry;
 
   if (dir == NULL) {
-    l->failed = 1;
+    l->failed = true;
     return;
   }
+
+  defer closedir(dir);
 
   while ((entry = readdir(dir)) != NULL) {
 
     char path[4096];
     struct stat st;
+    boxid_t id;
 
     if (!isId(entry->d_name, strlen(entry->d_name)))
       continue;
 
-    if (l->sweep &&
-        snprintf(path, sizeof path, "%s/%s", l->n->dir, entry->d_name) <
-            (int)sizeof path &&
+    if (l->sweep && pathOf(path, sizeof path, l->n->dir, entry->d_name) &&
         lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
         st.st_mtime < oldest) {
       unlink(path);
       continue;
     }
 
-    if (l->count == l->capacity) {
-      size_t more = l->capacity ? l->capacity * 2 : 64;
-      boxid_t *grown = realloc(l->ids, more * sizeof *grown);
-      if (grown == NULL) {
-        l->failed = 1;
-        break;
-      }
-      l->ids = grown;
-      l->capacity = more;
+    memcpy(id.text, entry->d_name, sizeof id.text);
+
+    if (!l->ids.push(id)) {
+      l->failed = true;
+      return;
     }
-
-    memcpy(l->ids[l->count++], entry->d_name, 37);
   }
-
-  closedir(dir);
 }
 
 /* ------------------------------------------------------------ datagrams */
@@ -224,9 +232,10 @@ static void listWork(void *raw) {
 static size_t packetOf(const notify_t *n, const char *id, char *out,
                        size_t size) {
 
-  int length = snprintf(out, size, "S3N1 %s", id);
+  text_t head = TEXT`S3N1 ${id}`;
+  size_t length = head.into(out, size);
 
-  if (length < 0 || (size_t)length >= size)
+  if (length >= size)
     return 0;
 
   if (n->secretLength > 0) {
@@ -235,38 +244,40 @@ static size_t packetOf(const notify_t *n, const char *id, char *out,
     unsigned int macLength = 0;
 
     if (HMAC(EVP_sha256(), n->secret, (int)n->secretLength,
-             (const unsigned char *)out, (size_t)length, mac,
-             &macLength) == NULL ||
-        (size_t)length + 1 + macLength * 2 >= size)
+             (const unsigned char *)out, length, mac, &macLength) == NULL ||
+        length + 1 + macLength * 2 >= size)
       return 0;
 
     out[length++] = ' ';
-    for (unsigned int i = 0; i < macLength; ++i)
-      length += snprintf(out + length, size - length, "%02x", mac[i]);
+
+    for (unsigned int i = 0; i < macLength; ++i) {
+      text_t digits = TEXT`${zeroed(hex(mac[i]), 2)}`;
+      length += digits.into(out + length, size - length);
+    }
   }
 
-  return (size_t)length;
+  return length;
 }
 
-/** The id a datagram is about, checked: 1, or 0 to drop it. */
-static int idOfPacket(const notify_t *n, const char *packet, size_t length,
-                      int fromPeer, boxid_t id) {
+/** The id a datagram is about, checked: true, or false to drop it. */
+static bool idOfPacket(const notify_t *n, const char *packet, size_t length,
+                       bool fromPeer, boxid_t *id) {
 
   char expected[160];
-  size_t want;
 
   if (length < 5 + 36 || memcmp(packet, "S3N1 ", 5) != 0 ||
       !isId(packet + 5, 36))
-    return 0;
+    return false;
 
-  memcpy(id, packet + 5, 36);
-  id[36] = '\0';
+  memcpy(id->text, packet + 5, 36);
+  id->text[36] = '\0';
 
   /* from a mail process here: the socket's permissions are its check */
   if (!fromPeer || n->secretLength == 0)
     return length == 5 + 36 || fromPeer;
 
-  want = packetOf(n, id, expected, sizeof expected);
+  size_t want = packetOf(n, id->text, expected, sizeof expected);
+
   return want > 0 && want == length &&
          CRYPTO_memcmp(expected, packet, length) == 0;
 }
@@ -286,7 +297,7 @@ static void forward(notify_t *n, const char *id) {
 }
 
 /** What waits on a socket, taken: touched, and from here sent on. */
-static void drain(notify_t *n, int fd, int fromPeer) {
+static void drain(notify_t *n, int fd, bool fromPeer) {
 
   boxid_t ids[DRAIN];
   size_t count = 0;
@@ -296,29 +307,29 @@ static void drain(notify_t *n, int fd, int fromPeer) {
     char packet[160];
     ssize_t got = recv(fd, packet, sizeof packet - 1, MSG_DONTWAIT);
     boxid_t id;
-    int known = 0;
+    bool known = false;
 
     if (got < 0)
       break;
 
     n->received++;
 
-    if (!idOfPacket(n, packet, (size_t)got, fromPeer, id))
+    if (!idOfPacket(n, packet, (size_t)got, fromPeer, &id))
       continue;
 
     /* a burst of saves into one mailbox is one touch */
     for (size_t i = 0; i < count && !known; ++i)
-      known = strcmp(ids[i], id) == 0;
+      known = strcmp(ids[i].text, id.text) == 0;
 
     if (!known)
-      memcpy(ids[count++], id, sizeof(boxid_t));
+      ids[count++] = id;
   }
 
   touchIds(n, ids, count);
 
   if (!fromPeer)
     for (size_t i = 0; i < count; ++i)
-      forward(n, ids[i]);
+      forward(n, ids[i].text);
 }
 
 /* ---------------------------------------------------------------- peers */
@@ -339,6 +350,8 @@ static void resolveWork(void *raw) {
   if (list == NULL)
     return;
 
+  defer free(list);
+
   for (char *name = strtok_r(list, ",", &save); name != NULL;
        name = strtok_r(NULL, ",", &save)) {
 
@@ -346,12 +359,15 @@ static void resolveWork(void *raw) {
     char port[16];
     char *colon = strrchr(name, ':');
 
-    /* name:port, but not the colons of an IPv6 address */
+    /* name:port, but not the colons of an IPv6 address. Written out in
+       the branch: a TEXT holds its parts in the block that made it */
     if (colon != NULL && strchr(name, ':') == colon) {
+      text_t given = TEXT`${colon + 1}`;
+      given.into(port, sizeof port);
       *colon = '\0';
-      snprintf(port, sizeof port, "%s", colon + 1);
     } else {
-      snprintf(port, sizeof port, "%d", r->n->port);
+      text_t usual = TEXT`${r->n->port}`;
+      usual.into(port, sizeof port);
     }
 
     memset(&hints, 0, sizeof hints);
@@ -386,8 +402,6 @@ static void resolveWork(void *raw) {
 
     freeaddrinfo(found);
   }
-
-  free(list);
 }
 
 static void resolve(notify_t *n) {
@@ -418,122 +432,127 @@ static void dropConnection(notify_t *n) {
   }
 }
 
+/** The connection, opened if there is none: false, said, if it cannot be. */
+static bool connected(notify_t *n) {
+
+  if (n->conn != NULL)
+    return true;
+
+  n->conn = meta_pgOpen(n->db);
+
+  if (n->conn != NULL && PQstatus(n->conn) == CONNECTION_OK)
+    return true;
+
+  fprintf(stderr, "s3box-notify: %s",
+          n->conn != NULL ? PQerrorMessage(n->conn) : "out of memory\n");
+  dropConnection(n);
+  return false;
+}
+
+/** The highest_modseq of `count` mailboxes from `from` on, into `now`
+    (sorted by id): false, said, when the database could not be asked. */
+static bool askModseqs(notify_t *n, seens_t *now, size_t from, size_t count) {
+
+  char[] list;
+
+  defer list.release();
+
+  for (size_t i = from; i < from + count; ++i) {
+    if (i > from && !list.push(','))
+      return false;
+    for (const char *at = (*now)[i].id.text; *at; ++at)
+      if (!list.push(*at))
+        return false;
+  }
+
+  if (!list.push('\0'))
+    return false;
+
+  PGconn *conn = n->conn;
+  const char *ids = list.items;
+  sql_t query = SQL`select id::text, highest_modseq from mailboxes
+                    where id = any(string_to_array(${ids}, ',')::uuid[])`;
+
+  defer query.release();
+
+  PGresult *rows = conn.ask(&query);
+
+  if (rows == NULL || meta_pgFailed(rows)) {
+    fprintf(stderr, "s3box-notify: polling: %s",
+            rows != NULL ? PQresultErrorMessage(rows)
+                         : PQerrorMessage(n->conn));
+    dropConnection(n);
+    return false;
+  }
+
+  for (int row = 0; row < PQntuples(rows); ++row) {
+    seen_t *s = bsearch(PQgetvalue(rows, row, 0), now->items, now->count,
+                        sizeof(seen_t), byId);
+    if (s != NULL)
+      s->modseq = atoll(PQgetvalue(rows, row, 1));
+  }
+
+  return true;
+}
+
 /**
  * The mailboxes there are files of, against the database: a file touched
  * when its mailbox's highest_modseq moved since the last look, when it is
  * new here, or when the mailbox is gone. 0, or -1 when the database could
  * not be asked (the last look is kept, nothing is lost).
  */
-static int pollDatabase(notify_t *n, int sweep) {
+static int pollDatabase(notify_t *n, bool sweep) {
 
   listing_t l = {.n = n, .sweep = sweep};
-  seen_t *now = NULL;
-  boxid_t *touch = NULL;
-  size_t touches = 0;
-  int answer = -1;
+  seens_t now;
+  boxids_t touch;
+
+  defer now.release();
+  defer touch.release();
 
   meta_offload(listWork, &l);
 
-  if (l.failed)
-    goto done;
+  /* here, not before: a defer copies the struct its receiver is in, and
+     only now does it hold what the listing found */
+  defer l.ids.release();
 
-  if (l.count > 0) {
-    now = calloc(l.count, sizeof *now);
-    touch = calloc(l.count, sizeof *touch);
-    if (now == NULL || touch == NULL)
-      goto done;
-  }
+  if (l.failed || !now.reserve(l.ids.count) || !touch.reserve(l.ids.count))
+    return -1;
 
-  qsort(l.ids, l.count, sizeof(boxid_t), byId);
+  qsort(l.ids.items, l.ids.count, sizeof(boxid_t), byId);
 
-  for (size_t i = 0; i < l.count; ++i) {
-    memcpy(now[i].id, l.ids[i], sizeof(boxid_t));
-    now[i].modseq = -1;
-  }
+  for (size_t i = 0; i < l.ids.count; ++i)
+    now.push((seen_t){.id = l.ids[i], .modseq = -1});
 
-  if (l.count > 0 && n->db == NULL) {
-    answer = 0;
-    goto done;
-  }
+  if (now.count > 0 && n->db == NULL)
+    return 0;
 
-  if (l.count > 0 && n->conn == NULL) {
-    n->conn = meta_pgOpen(n->db);
-    if (n->conn == NULL || PQstatus(n->conn) != CONNECTION_OK) {
-      fprintf(stderr, "s3box-notify: %s",
-              n->conn != NULL ? PQerrorMessage(n->conn) : "out of memory\n");
-      dropConnection(n);
-      goto done;
-    }
-  }
+  if (now.count > 0 && !connected(n))
+    return -1;
 
-  for (size_t from = 0; from < l.count; from += POLL_CHUNK) {
-
-    size_t to = from + POLL_CHUNK < l.count ? from + POLL_CHUNK : l.count;
-    char *list = malloc((to - from) * 37 + 1);
-    PGresult *rows;
-    size_t at = 0;
-
-    if (list == NULL)
-      goto done;
-
-    for (size_t i = from; i < to; ++i) {
-      memcpy(list + at, l.ids[i], 36);
-      at += 36;
-      list[at++] = i + 1 < to ? ',' : '\0';
-    }
-
-    {
-      PGconn *conn = n->conn;
-      const char *ids = list;
-      sql_t query = SQL`select id::text, highest_modseq from mailboxes
-                        where id = any(string_to_array(${ids}, ',')::uuid[])`;
-      rows = conn.ask(&query);
-    }
-
-    free(list);
-
-    if (rows == NULL || meta_pgFailed(rows)) {
-      fprintf(stderr, "s3box-notify: polling: %s",
-              rows != NULL ? PQresultErrorMessage(rows)
-                           : PQerrorMessage(n->conn));
-      if (rows != NULL)
-        PQclear(rows);
-      dropConnection(n);
-      goto done;
-    }
-
-    for (int row = 0; row < PQntuples(rows); ++row) {
-      seen_t *s = bsearch(PQgetvalue(rows, row, 0), now, l.count,
-                          sizeof *now, byId);
-      if (s != NULL)
-        s->modseq = atoll(PQgetvalue(rows, row, 1));
-    }
-
-    PQclear(rows);
+  for (size_t from = 0; from < now.count; from += POLL_CHUNK) {
+    size_t count = now.count - from < POLL_CHUNK ? now.count - from
+                                                 : POLL_CHUNK;
+    if (!askModseqs(n, &now, from, count))
+      return -1;
   }
 
   /* new here, moved on, or gone: someone may be waiting for it */
-  for (size_t i = 0; i < l.count; ++i) {
-    seen_t *before =
-        bsearch(now[i].id, n->seen, n->seenCount, sizeof *now, byId);
+  for (size_t i = 0; i < now.count; ++i) {
+    seen_t *before = bsearch(now[i].id.text, n->seen.items, n->seen.count,
+                             sizeof(seen_t), byId);
     if (before == NULL || before->modseq != now[i].modseq)
-      memcpy(touch[touches++], now[i].id, sizeof(boxid_t));
+      touch.push(now[i].id);
   }
 
-  touchIds(n, touch, touches);
+  touchIds(n, touch.items, touch.count);
 
-  free(n->seen);
+  /* the look is kept: `now` lets go of it, so its defer frees nothing */
+  n->seen.release();
   n->seen = now;
-  n->seenCount = l.count;
-  now = NULL;
+  now = (seens_t){0};
   n->polls++;
-  answer = 0;
-
-done:
-  free(now);
-  free(touch);
-  free(l.ids);
-  return answer;
+  return 0;
 }
 
 /* ----------------------------------------------------------------- main */
@@ -542,12 +561,10 @@ static int openSockets(notify_t *n) {
 
   struct sockaddr_un local;
   char path[sizeof local.sun_path];
-  struct epoll_event event;
   int off = 0;
 
   /* the mail processes' way in */
-  if (snprintf(path, sizeof path, "%s/" SOCKET_NAME, n->dir) >=
-      (int)sizeof path) {
+  if (!pathOf(path, sizeof path, n->dir, SOCKET_NAME)) {
     fprintf(stderr, "s3box-notify: %s is too long a path\n", n->dir);
     return -1;
   }
@@ -598,26 +615,11 @@ static int openSockets(notify_t *n) {
     }
   }
 
-  /* one descriptor to wait on for both */
-  n->events = epoll_create1(EPOLL_CLOEXEC);
-  if (n->events < 0)
-    return -1;
-
-  memset(&event, 0, sizeof event);
-  event.events = EPOLLIN;
-  event.data.fd = n->local;
-  if (epoll_ctl(n->events, EPOLL_CTL_ADD, n->local, &event) < 0)
-    return -1;
-  event.data.fd = n->udp;
-  if (epoll_ctl(n->events, EPOLL_CTL_ADD, n->udp, &event) < 0)
-    return -1;
-
   return 0;
 }
 
-static void *notifier(void *raw) {
+static void notifier(notify_t *n) {
 
-  notify_t *n = raw;
   long now = meta_monotonicMs();
   long nextPoll = now, nextResolve = now, nextSweep = now + SWEEP_MS;
   long backoff = n->pollMs;
@@ -630,10 +632,18 @@ static void *notifier(void *raw) {
   for (;;) {
 
     long until = nextPoll < nextResolve ? nextPoll : nextResolve;
+    bool woken = false;
 
-    if (meta_readableUntil(n->events, until) >= 0) {
-      drain(n, n->local, 0);
-      drain(n, n->udp, 1);
+    select {
+      case readable(n->local):  woken = true;
+      case readable(n->udp):    woken = true;
+      case until(until):        woken = false;
+    }
+
+    /* both, whichever woke it: a busy one must not starve the other */
+    if (woken) {
+      drain(n, n->local, false);
+      drain(n, n->udp, true);
     }
 
     now = meta_monotonicMs();
@@ -644,7 +654,7 @@ static void *notifier(void *raw) {
     }
 
     if (now >= nextPoll) {
-      int sweep = now >= nextSweep;
+      bool sweep = now >= nextSweep;
       if (pollDatabase(n, sweep) == 0) {
         backoff = n->pollMs;
         if (sweep)
@@ -655,8 +665,6 @@ static void *notifier(void *raw) {
       nextPoll = meta_monotonicMs() + backoff;
     }
   }
-
-  return NULL;
 }
 
 static int readSecret(notify_t *n, const char *file) {
@@ -708,7 +716,6 @@ int main(int argc, char **argv) {
   static notify_t n;
   const char *secretFile = NULL;
   int option;
-  task run;
 
   n.db = getenv("S3BOX_DB");
   if (n.db != NULL && n.db[0] == '\0')
@@ -717,7 +724,7 @@ int main(int argc, char **argv) {
   n.port = 24250;
   n.pollMs = 10000;
   n.maxAgeDays = 7;
-  n.local = n.udp = n.events = -1;
+  n.local = n.udp = -1;
 
   while ((option = getopt_long(argc, argv, "d:p:P:s:i:a:h", options, NULL)) !=
          -1) {
@@ -763,7 +770,9 @@ int main(int argc, char **argv) {
   if (openSockets(&n) < 0)
     return 1;
 
-  go run notifier(&n);
-  join run;
+  task {
+    go notifier(&n);
+  }
+
   return 1;
 }

@@ -198,6 +198,8 @@ void s3box_snapshot_fetch(struct s3box_mailbox *mbox) {
   } T_END;
 
   mbox->from_snapshot = placed;
+  if (placed)
+    mbox->lift_pending = TRUE;
 }
 
 /* ------------------------------------------------------------------ write */

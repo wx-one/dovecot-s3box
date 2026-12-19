@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.1.2
+
+### Fixes
+
+- A sync no longer lifts the mailbox's modseqs in the database after every change. Any session's
+  STORE leaves the index's own count past the database's until its sync, and every sync took that
+  for an index rebuilt from scratch: it rewrote the modseq of every message of the mailbox - each
+  flag change cost as much as the mailbox is large - and every other host then pulled all of them
+  again. Now only after a rebuild or a snapshot.
+- The janitor removes tombstones one mailbox per transaction. One statement for a batch of 2000 held
+  the rows of hundreds of mailboxes - the rows every save and flag change writes - and under load
+  it conflicted with all of them and never got through.
+- Mail processes no longer leak every statement they run. Each query owns an allocation that was
+  never given back; with processes serving many connections it added up.
+- A login no longer closes the database connection and opens another when `s3box_db` has no
+  `connect_timeout` of its own.
+- The janitor removes tombstones over several connections at once (`--workers`, 8 by default):
+  one after the other it did not keep up with a server expunging all day. 3.5 times as fast in
+  a test of 40 000 tombstones.
+
+### Deployment
+
+- `deploy/kubernetes.yaml`: IMAP and LMTP processes serve up to 1000 connections each, keeping their
+  connections to the database and S3, and the pods have the whole port range for them. The README
+  says why (Many logins).
+
 ## 0.1.1
 
 ### Fixes

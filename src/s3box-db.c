@@ -12,8 +12,8 @@
  */
 #include <meta_pg.h>
 #include <meta_tasks.h>
+#include <meta_text.h>
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -41,25 +41,26 @@ static long pauseMs(int attempt) {
 /* the longest a statement may take: the biggest is a thousand rows */
 #define S3BOX_STATEMENT_TIMEOUT "60s"
 
+/* s3box_db as it was given, and as it is used */
+static char *given;
 static char *conninfo;
 static PGconn *connection;
 
 void s3boxDbConfigure(const char *text) {
 
-  if (conninfo != NULL && strcmp(conninfo, text) == 0)
+  /* every login asks: the same answer keeps the connection */
+  if (given != NULL && strcmp(given, text) == 0)
     return;
 
+  free(given);
   free(conninfo);
+  given = strdup(text);
 
   /* a host that does not answer fails the login, not hangs it */
-  if (strstr(text, "connect_timeout") == NULL) {
-    size_t room = strlen(text) + sizeof " connect_timeout=10";
-    conninfo = malloc(room);
-    if (conninfo != NULL)
-      snprintf(conninfo, room, "%s connect_timeout=10", text);
-  } else {
-    conninfo = strdup(text);
-  }
+  text_t full = strstr(text, "connect_timeout") == NULL
+                    ? TEXT`${text} connect_timeout=10`
+                    : TEXT`${text}`;
+  conninfo = full.owned();
 
   s3boxDbClose();
 }
@@ -77,18 +78,23 @@ typedef struct {
 
 typedef int (*body_t)(tx_t *tx, PGconn *db, void *context);
 
+/** `text` into `into`, cut to fit. */
+static void copy(char *into, size_t room, const char *text) {
+  text_t all = TEXT`${text}`;
+  all.into(into, room);
+}
+
 static void failWith(s3boxDbError_t *error, const char *state,
                      const char *why) {
 
   size_t length;
 
-  snprintf(error->state, sizeof error->state, "%s", state);
-  snprintf(error->why, sizeof error->why, "%s", why);
+  copy(error->state, sizeof error->state, state);
+  copy(error->why, sizeof error->why, why);
 
   /* libpq ends its messages with a newline, which an error line should not */
   length = strlen(error->why);
-  while (length > 0 && (error->why[length - 1] == '\n' ||
-                        error->why[length - 1] == ' '))
+  while (length > 0 && error->why[length - 1] in {'\n', ' '})
     error->why[--length] = '\0';
 }
 
@@ -147,13 +153,9 @@ static int db(s3boxDbError_t *error) {
       failWith(error, "",
                result != NULL ? PQresultErrorMessage(result)
                               : PQerrorMessage(connection));
-      if (result != NULL)
-        PQclear(result);
       closeTask(NULL);
       return -1;
     }
-
-    PQclear(result);
   }
 
   return 0;
@@ -177,8 +179,7 @@ static PGresult *ask(tx_t *tx, PGconn *conn, const sql_t *query) {
 
     const char *state = PQresultErrorField(result, PG_DIAG_SQLSTATE);
 
-    failWith(tx->error, state != NULL ? state : "",
-             PQresultErrorMessage(result));
+    failWith(tx->error, state ?: "", PQresultErrorMessage(result));
     tx->retry = state != NULL && strcmp(state, "40001") == 0;
     PQclear(result);
     return NULL;
@@ -192,43 +193,30 @@ static int run(tx_t *tx, PGconn *conn, const sql_t *query) {
 
   PGresult *result = ask(tx, conn, query);
 
-  if (result == NULL)
-    return -1;
-
-  PQclear(result);
-  return 0;
+  return result != NULL ? 0 : -1;
 }
 
-static int plain(tx_t *tx, PGconn *conn, const char *text) {
+/** A result kept for the caller, let go before an attempt fills it again. */
+static void drop(PGresult **rows) {
 
-  PGresult *result = conn.query(text);
-
-  if (result == NULL) {
-    failWith(tx->error, "", PQerrorMessage(conn));
-    closeTask(NULL);
-    tx->retry = true;
-    tx->lost = true;
-    return -1;
+  if (*rows != NULL) {
+    PQclear(*rows);
+    *rows = NULL;
   }
-
-  if (meta_pgFailed(result)) {
-    const char *state = PQresultErrorField(result, PG_DIAG_SQLSTATE);
-    failWith(tx->error, state != NULL ? state : "",
-             PQresultErrorMessage(result));
-    tx->retry = state != NULL && strcmp(state, "40001") == 0;
-    PQclear(result);
-    return -1;
-  }
-
-  PQclear(result);
-  return 0;
 }
 
 /** BEGIN, the body, COMMIT; again from the start when that is the answer. */
 static int transact(body_t body, void *context, s3boxDbError_t *error,
                     int *attempts) {
 
+  sql_t begin = SQL`BEGIN ISOLATION LEVEL SERIALIZABLE`;
+  sql_t commit = SQL`COMMIT`;
+  sql_t rollback = SQL`ROLLBACK`;
   bool unsure = false;
+
+  defer begin.release();
+  defer commit.release();
+  defer rollback.release();
 
   for (int attempt = 0; attempt < RETRIES; ++attempt) {
 
@@ -248,7 +236,7 @@ static int transact(body_t body, void *context, s3boxDbError_t *error,
 
     conn = connection;
 
-    if (plain(&tx, conn, "BEGIN ISOLATION LEVEL SERIALIZABLE") < 0) {
+    if (run(&tx, conn, &begin) < 0) {
       if (tx.retry)
         continue;
       return -1;
@@ -258,7 +246,7 @@ static int transact(body_t body, void *context, s3boxDbError_t *error,
 
     if (answer >= 0) {
 
-      if (plain(&tx, conn, "COMMIT") == 0)
+      if (run(&tx, conn, &commit) == 0)
         return answer;
 
       /* whether it committed nobody knows: the next attempt has to ask */
@@ -271,7 +259,7 @@ static int transact(body_t body, void *context, s3boxDbError_t *error,
     if (connection != NULL) {
       s3boxDbError_t ignored = {{0}, {0}};
       tx_t quiet = {.error = &ignored, .retry = false};
-      plain(&quiet, connection, "ROLLBACK");
+      run(&quiet, connection, &rollback);
     }
 
     if (!tx.retry)
@@ -344,8 +332,7 @@ static uint64_t number(const PGresult *result, int row, int column) {
 static void readMailbox(const PGresult *result, int row,
                         s3boxDbMailbox_t *mailbox) {
 
-  snprintf(mailbox->id, sizeof mailbox->id, "%s",
-           PQgetvalue(result, row, 0));
+  copy(mailbox->id, sizeof mailbox->id, PQgetvalue(result, row, 0));
   mailbox->uidValidity = (uint32_t)number(result, row, 1);
   mailbox->nextUid = (uint32_t)number(result, row, 2);
   mailbox->highestModseq = number(result, row, 3);
@@ -363,32 +350,28 @@ typedef struct {
 static int lookupBody(tx_t *tx, PGconn *conn, void *raw) {
 
   lookup_t *at = raw;
-  PGresult *result;
-  int found;
+  sql_t query = at->id != NULL
+                    ? SQL`select id::text, uid_validity, next_uid,
+                                 highest_modseq, purged_modseq
+                          from mailboxes where id = ${at->id}::uuid`
+                    : SQL`select id::text, uid_validity, next_uid,
+                                 highest_modseq, purged_modseq
+                          from mailboxes
+                          where user_name = ${at->user}
+                            and name = ${at->name}`;
 
-  if (at->id != NULL) {
-    sql_t query = SQL`select id::text, uid_validity, next_uid,
-                             highest_modseq, purged_modseq
-                      from mailboxes where id = ${at->id}::uuid`;
-    result = ask(tx, conn, &query);
-  } else {
-    sql_t query = SQL`select id::text, uid_validity, next_uid,
-                             highest_modseq, purged_modseq
-                      from mailboxes
-                      where user_name = ${at->user} and name = ${at->name}`;
-    result = ask(tx, conn, &query);
-  }
+  defer query.release();
+
+  PGresult *result = ask(tx, conn, &query);
 
   if (result == NULL)
     return -1;
 
-  found = PQntuples(result) > 0;
+  if (PQntuples(result) == 0)
+    return 0;
 
-  if (found)
-    readMailbox(result, 0, at->mailbox);
-
-  PQclear(result);
-  return found;
+  readMailbox(result, 0, at->mailbox);
+  return 1;
 }
 
 int s3boxDbMailboxByName(const char *user, const char *name,
@@ -415,46 +398,42 @@ typedef struct {
 static int statusBody(tx_t *tx, PGconn *conn, void *raw) {
 
   status_t *at = raw;
-  PGresult *result;
-  int found;
+  /* 8: MAIL_SEEN. The rows of one mailbox are next to each other in the
+     primary key: one range scanned, nothing sent but two numbers. */
+  sql_t query = at->counts
+                    ? SQL`select m.id::text, m.uid_validity, m.next_uid,
+                                 m.highest_modseq, m.purged_modseq,
+                                 c.messages, c.unseen
+                          from mailboxes m,
+                               lateral (select count(*) as messages,
+                                               count(*) filter (
+                                                 where flags & 8 = 0)
+                                                 as unseen
+                                        from messages
+                                        where mailbox_id = m.id
+                                          and not expunged) c
+                          where m.user_name = ${at->user}
+                            and m.name = ${at->name}`
+                    : SQL`select id::text, uid_validity, next_uid,
+                                 highest_modseq, purged_modseq, 0, 0
+                          from mailboxes
+                          where user_name = ${at->user}
+                            and name = ${at->name}`;
 
-  if (at->counts) {
-    /* 8: MAIL_SEEN. The rows of one mailbox are next to each other in the
-       primary key: one range scanned, nothing sent but two numbers. */
-    sql_t query = SQL`select m.id::text, m.uid_validity, m.next_uid,
-                             m.highest_modseq, m.purged_modseq,
-                             c.messages, c.unseen
-                      from mailboxes m,
-                           lateral (select count(*) as messages,
-                                           count(*) filter (
-                                             where flags & 8 = 0) as unseen
-                                    from messages
-                                    where mailbox_id = m.id
-                                      and not expunged) c
-                      where m.user_name = ${at->user}
-                        and m.name = ${at->name}`;
-    result = ask(tx, conn, &query);
-  } else {
-    sql_t query = SQL`select id::text, uid_validity, next_uid,
-                             highest_modseq, purged_modseq, 0, 0
-                      from mailboxes
-                      where user_name = ${at->user} and name = ${at->name}`;
-    result = ask(tx, conn, &query);
-  }
+  defer query.release();
+
+  PGresult *result = ask(tx, conn, &query);
 
   if (result == NULL)
     return -1;
 
-  found = PQntuples(result) > 0;
+  if (PQntuples(result) == 0)
+    return 0;
 
-  if (found) {
-    readMailbox(result, 0, at->mailbox);
-    at->messages = (uint32_t)number(result, 0, 5);
-    at->unseen = (uint32_t)number(result, 0, 6);
-  }
-
-  PQclear(result);
-  return found;
+  readMailbox(result, 0, at->mailbox);
+  at->messages = (uint32_t)number(result, 0, 5);
+  at->unseen = (uint32_t)number(result, 0, 6);
+  return 1;
 }
 
 int s3boxDbStatus(const char *user, const char *name, bool counts,
@@ -484,11 +463,9 @@ static int listBody(tx_t *tx, PGconn *conn, void *raw) {
                       and strpos(name, e'\x01') = 0
                     order by name`;
 
-  if (at->rows != NULL) {
-    PQclear(at->rows);
-    at->rows = NULL;
-  }
+  defer query.release();
 
+  drop(&at->rows);
   at->rows = ask(tx, conn, &query);
   return at->rows != NULL ? 0 : -1;
 }
@@ -498,8 +475,7 @@ PGresult *s3boxDbMailboxes(const char *user, s3boxDbError_t *error) {
   list_t at = {.user = user};
 
   if (inTask(listBody, &at, error, "db mailboxes") < 0) {
-    if (at.rows != NULL)
-      PQclear(at.rows);
+    drop(&at.rows);
     return NULL;
   }
 
@@ -514,11 +490,9 @@ static int subscriptionsBody(tx_t *tx, PGconn *conn, void *raw) {
   sql_t query = SQL`select name from subscriptions
                     where user_name = ${at->user} order by name`;
 
-  if (at->rows != NULL) {
-    PQclear(at->rows);
-    at->rows = NULL;
-  }
+  defer query.release();
 
+  drop(&at->rows);
   at->rows = ask(tx, conn, &query);
   return at->rows != NULL ? 0 : -1;
 }
@@ -528,8 +502,7 @@ PGresult *s3boxDbSubscriptions(const char *user, s3boxDbError_t *error) {
   list_t at = {.user = user};
 
   if (inTask(subscriptionsBody, &at, error, "db subscriptions") < 0) {
-    if (at.rows != NULL)
-      PQclear(at.rows);
+    drop(&at.rows);
     return NULL;
   }
 
@@ -544,16 +517,16 @@ typedef struct {
 static int subscribeBody(tx_t *tx, PGconn *conn, void *raw) {
 
   subscribe_t *at = raw;
+  sql_t query = at->set
+                    ? SQL`insert into subscriptions (user_name, name)
+                          values (${at->user}, ${at->name})
+                          on conflict do nothing`
+                    : SQL`delete from subscriptions
+                          where user_name = ${at->user}
+                            and name = ${at->name}`;
 
-  if (at->set) {
-    sql_t query = SQL`insert into subscriptions (user_name, name)
-                      values (${at->user}, ${at->name})
-                      on conflict do nothing`;
-    return run(tx, conn, &query);
-  }
+  defer query.release();
 
-  sql_t query = SQL`delete from subscriptions
-                    where user_name = ${at->user} and name = ${at->name}`;
   return run(tx, conn, &query);
 }
 
@@ -574,7 +547,6 @@ static int createBody(tx_t *tx, PGconn *conn, void *raw) {
   create_t *at = raw;
   long now = (long)time(NULL);
   long asked = (long)at->uidValidity;
-  long validity;
   /* the user's count moves on: to the one asked for (dsync keeps a
      mailbox's), or else past the last one given, and never below now - so
      a mailbox deleted and made again in the same second gets a new one */
@@ -589,15 +561,15 @@ static int createBody(tx_t *tx, PGconn *conn, void *raw) {
                                     else greatest(uid_validities.last + 1,
                                                   ${now}::int8) end
                     returning last`;
-  PGresult *result = ask(tx, conn, &count);
-  int made;
 
-  if (result == NULL)
+  defer count.release();
+
+  PGresult *counted = ask(tx, conn, &count);
+
+  if (counted == NULL)
     return -1;
 
-  validity = asked > 0 ? asked : atol(PQgetvalue(result, 0, 0));
-  PQclear(result);
-
+  long validity = asked > 0 ? asked : (long)number(counted, 0, 0);
   sql_t query = SQL`insert into mailboxes
                       (id, user_name, name, uid_validity, next_uid,
                        highest_modseq, created_at)
@@ -605,14 +577,15 @@ static int createBody(tx_t *tx, PGconn *conn, void *raw) {
                             ${validity}, 1, 1, ${now})
                     on conflict (user_name, name) do nothing
                     returning id`;
-  result = ask(tx, conn, &query);
 
-  if (result == NULL)
+  defer query.release();
+
+  PGresult *made = ask(tx, conn, &query);
+
+  if (made == NULL)
     return -1;
 
-  made = PQntuples(result) > 0;
-  PQclear(result);
-  return made;
+  return PQntuples(made) > 0;
 }
 
 int s3boxDbMailboxCreate(const char *user, const char *name, const char *id,
@@ -632,9 +605,8 @@ static int renameBody(tx_t *tx, PGconn *conn, void *raw) {
 
   rename_t *at = raw;
   long keep = (long)strlen(at->from) + 1;
-  char below[1024];
-
-  snprintf(below, sizeof below, "%s%c", at->from, at->separator);
+  char separatorText[2] = {at->separator, '\0'};
+  const char *separator = separatorText;
 
   /* typed: CockroachDB infers `$1 || substr(name, $2)` as NULL */
   sql_t query = SQL`update mailboxes
@@ -642,7 +614,10 @@ static int renameBody(tx_t *tx, PGconn *conn, void *raw) {
                                substr(name, ${keep}::int)
                     where user_name = ${at->user}
                       and (name = ${at->from}
-                           or substr(name, 1, ${keep}) = ${(const char *)below})`;
+                           or substr(name, 1, ${keep}) =
+                              ${at->from}::text || ${separator}::text)`;
+
+  defer query.release();
 
   return run(tx, conn, &query) < 0 ? -1 : 1;
 }
@@ -683,11 +658,10 @@ static int deleteBody(tx_t *tx, PGconn *conn, void *raw) {
                     returning encode(blobs.guid, 'hex')`;
   sql_t box = SQL`delete from mailboxes where id = ${at->id}::uuid`;
 
-  if (at->purged != NULL) {
-    PQclear(at->purged);
-    at->purged = NULL;
-  }
+  defer blobs.release();
+  defer box.release();
 
+  drop(&at->purged);
   at->purged = ask(tx, conn, &blobs);
 
   if (at->purged == NULL)
@@ -714,13 +688,15 @@ static int drainBody(tx_t *tx, PGconn *conn, void *raw) {
                                   where mailbox_id = ${at->id}::uuid
                                     and expunged
                                   limit ${limit})`;
+
+  defer query.release();
+
   PGresult *result = ask(tx, conn, &query);
 
   if (result == NULL)
     return -1;
 
   at->deleted = strtol(PQcmdTuples(result), NULL, 10);
-  PQclear(result);
   return 0;
 }
 
@@ -737,8 +713,7 @@ PGresult *s3boxDbMailboxDelete(const char *id, s3boxDbError_t *error) {
   } while (drain.deleted >= PUSH_ROWS);
 
   if (inTask(deleteBody, &at, error, "db delete") < 0) {
-    if (at.purged != NULL)
-      PQclear(at.purged);
+    drop(&at.purged);
     return NULL;
   }
 
@@ -764,6 +739,8 @@ static int updateBody(tx_t *tx, PGconn *conn, void *raw) {
                         next_uid = greatest(next_uid, ${next}),
                         highest_modseq = greatest(highest_modseq, ${modseq})
                     where id = ${at->id}::uuid`;
+
+  defer query.release();
 
   return run(tx, conn, &query);
 }
@@ -797,22 +774,23 @@ static int liftBody(tx_t *tx, PGconn *conn, void *raw) {
                                        ${step}
                   where id = ${at->id}::uuid
                   returning highest_modseq`;
-  PGresult *result = ask(tx, conn, &box);
-  long modseq;
 
-  if (result == NULL)
+  defer box.release();
+
+  PGresult *lifted = ask(tx, conn, &box);
+
+  if (lifted == NULL)
     return -1;
 
-  if (PQntuples(result) == 0) {
-    PQclear(result);
+  if (PQntuples(lifted) == 0)
     return 0;
-  }
 
-  modseq = (long)number(result, 0, 0);
-  PQclear(result);
-
+  long modseq = (long)number(lifted, 0, 0);
   sql_t rows = SQL`update messages set modseq = ${modseq}
                    where mailbox_id = ${at->id}::uuid and not expunged`;
+
+  defer rows.release();
+
   return run(tx, conn, &rows);
 }
 
@@ -838,49 +816,40 @@ typedef struct {
 } append_t;
 
 /** Values as one text, separated: what unnest takes apart again. */
-typedef struct {
-  char *text;
-  size_t length, room;
-  bool broke;
-} columnText_t;
+typedef char[] column_t;
 
-static void columnAdd(columnText_t *column, size_t index, char separator,
+static bool columnAdd(column_t *column, size_t index, char separator,
                       const char *value) {
 
-  size_t length = strlen(value);
-  size_t need = length + 2;
-
-  if (column->broke)
-    return;
-
-  if (column->length + need > column->room) {
-
-    size_t room = (column->room + need) * 2;
-    char *grown = realloc(column->text, room);
-
-    if (grown == NULL) {
-      column->broke = true;
-      return;
-    }
-
-    column->text = grown;
-    column->room = room;
-  }
+  bool fits = true;
 
   /* by place, not by length: an empty value keeps its place too */
   if (index > 0)
-    column->text[column->length++] = separator;
+    fits = column->push(separator);
 
-  memcpy(column->text + column->length, value, length);
-  column->length += length;
-  column->text[column->length] = '\0';
+  for (const char *at = value; fits && *at != '\0'; ++at)
+    fits = column->push(*at);
+
+  return fits;
 }
 
-static void columnNumber(columnText_t *column, size_t index,
-                         long long value) {
-  char text[24];
-  snprintf(text, sizeof text, "%lld", value);
-  columnAdd(column, index, ',', text);
+static bool columnNumber(column_t *column, size_t index, long long value) {
+
+  char digits[24];
+  text_t number = TEXT`${value}`;
+
+  number.into(digits, sizeof digits);
+  return columnAdd(column, index, ',', digits);
+}
+
+/** The text of a column, ended: the database gets it from here. */
+static bool columnEnd(column_t *column) {
+
+  if (!column->push('\0'))
+    return false;
+
+  column->count--;
+  return true;
 }
 
 /* keywords may hold commas - IMAP lets them - but never a control char */
@@ -888,44 +857,49 @@ static void columnNumber(columnText_t *column, size_t index,
 
 /** The messages of a save as columns, lists the database takes apart. */
 typedef struct {
-  columnText_t guids, flags, keywords, received, saved, sizes, copies, uids;
+  column_t guids, flags, keywords, received, saved, sizes, copies, uids;
   char separator[2];
 } columns_t;
 
-static void columnsFree(columns_t *c) {
-  free(c->guids.text);
-  free(c->flags.text);
-  free(c->keywords.text);
-  free(c->received.text);
-  free(c->saved.text);
-  free(c->sizes.text);
-  free(c->copies.text);
-  free(c->uids.text);
+/* by pointer: a defer then gives back what the columns hold when the block
+   ends, not the empty ones it saw where it stood */
+static void columns_t.release(columns_t *self) {
+  self->guids.release();
+  self->flags.release();
+  self->keywords.release();
+  self->received.release();
+  self->saved.release();
+  self->sizes.release();
+  self->copies.release();
+  self->uids.release();
 }
 
 static bool columnsOf(const append_t *at, columns_t *c) {
 
-  memset(c, 0, sizeof *c);
-  c->separator[0] = KEYWORD_SEPARATOR;
+  bool fits = true;
 
-  for (size_t i = 0; i < at->count; ++i) {
+  c->separator[0] = KEYWORD_SEPARATOR;
+  c->separator[1] = '\0';
+
+  for (size_t i = 0; fits && i < at->count; ++i) {
 
     const s3boxDbNew_t *message = &at->messages[i];
 
-    columnAdd(&c->guids, i, ',', message->guid);
-    columnNumber(&c->flags, i, (long long)message->flags);
-    columnAdd(&c->keywords, i, KEYWORD_SEPARATOR,
-              message->keywords != NULL ? message->keywords : "");
-    columnNumber(&c->received, i, (long long)message->receivedAt);
-    columnNumber(&c->saved, i, (long long)message->savedAt);
-    columnNumber(&c->sizes, i, (long long)message->size);
-    columnAdd(&c->copies, i, ',', message->copy ? "t" : "f");
-    columnNumber(&c->uids, i, (long long)message->uid);
+    fits = columnAdd(&c->guids, i, ',', message->guid) &&
+           columnNumber(&c->flags, i, (long long)message->flags) &&
+           columnAdd(&c->keywords, i, KEYWORD_SEPARATOR,
+                     message->keywords ?: "") &&
+           columnNumber(&c->received, i, (long long)message->receivedAt) &&
+           columnNumber(&c->saved, i, (long long)message->savedAt) &&
+           columnNumber(&c->sizes, i, (long long)message->size) &&
+           columnAdd(&c->copies, i, ',', message->copy ? "t" : "f") &&
+           columnNumber(&c->uids, i, (long long)message->uid);
   }
 
-  return !(c->guids.broke || c->flags.broke || c->keywords.broke ||
-           c->received.broke || c->saved.broke || c->sizes.broke ||
-           c->copies.broke || c->uids.broke);
+  return fits && columnEnd(&c->guids) && columnEnd(&c->flags) &&
+         columnEnd(&c->keywords) && columnEnd(&c->received) &&
+         columnEnd(&c->saved) && columnEnd(&c->sizes) &&
+         columnEnd(&c->copies) && columnEnd(&c->uids);
 }
 
 /** The rows of a save, from its columns: n, guid, flags, keywords, ... */
@@ -933,19 +907,103 @@ static bool columnsOf(const append_t *at, columns_t *c) {
   SQL`select n, guid, f::int8 as flags, coalesce(k, '') as keywords,         \
              r::int8 as received, s::int8 as saved, z::int8 as size,         \
              c = 't' as copy, u::int8 as uid                                  \
-      from unnest(string_to_array(${(c)->guids.text}, ','),                  \
-                  string_to_array(${(c)->flags.text}, ','),                  \
-                  string_to_array(${(c)->keywords.text}, ${(c)->separator}), \
-                  string_to_array(${(c)->received.text}, ','),               \
-                  string_to_array(${(c)->saved.text}, ','),                  \
-                  string_to_array(${(c)->sizes.text}, ','),                  \
-                  string_to_array(${(c)->copies.text}, ','),                 \
-                  string_to_array(${(c)->uids.text}, ','))                   \
+      from unnest(string_to_array(${(c)->guids.items}, ','),                 \
+                  string_to_array(${(c)->flags.items}, ','),                 \
+                  string_to_array(${(c)->keywords.items}, ${(c)->separator}), \
+                  string_to_array(${(c)->received.items}, ','),              \
+                  string_to_array(${(c)->saved.items}, ','),                 \
+                  string_to_array(${(c)->sizes.items}, ','),                 \
+                  string_to_array(${(c)->copies.items}, ','),                \
+                  string_to_array(${(c)->uids.items}, ','))                  \
            with ordinality as m(guid, f, k, r, s, z, c, u, n)`
 
 static void outOfUids(tx_t *tx) {
   failWith(tx->error, "",
            "the mailbox has used up its uids: s3box-janitor renumbers it");
+}
+
+/** Whether an earlier attempt saved them already: 1 if its first uid holds
+    the first message, 0 if not, -1 on error. */
+static int savedBefore(tx_t *tx, PGconn *conn, const append_t *at) {
+
+  long earlier = (long)at->firstUid;
+  const char *guid = at->messages[0].guid;
+  sql_t done = SQL`select count(*) from messages
+                   where mailbox_id = ${at->id}::uuid and uid = ${earlier}
+                     and guid = decode(${guid}, 'hex')`;
+
+  defer done.release();
+
+  PGresult *result = ask(tx, conn, &done);
+
+  if (result == NULL)
+    return -1;
+
+  return number(result, 0, 0) > 0;
+}
+
+/** Whether every message asks for a uid, in order. */
+static bool askedInOrder(const append_t *at) {
+
+  if (at->count == 0)
+    return false;
+
+  for (size_t i = 0; i < at->count; ++i)
+    if (at->messages[i].uid == 0 ||
+        (i > 0 && at->messages[i].uid <= at->messages[i - 1].uid))
+      return false;
+
+  return true;
+}
+
+/**
+ * The uids of a save, and the modseq: the ones asked for, if all ask and in
+ * order, taken when nothing at or past the first of them has been given
+ * out; the next ones otherwise. A row of the first uid, the modseq and the
+ * uid_validity - none when the mailbox is gone - or NULL on error.
+ */
+static PGresult *reserveUids(tx_t *tx, PGconn *conn, append_t *at) {
+
+  long count = (long)at->count;
+  long step = S3BOX_MODSEQ_STEP;
+
+  at->ownUids = false;
+
+  if (askedInOrder(at)) {
+
+    long low = (long)at->messages[0].uid;
+    long high = (long)at->messages[at->count - 1].uid;
+    sql_t claim = SQL`update mailboxes
+                      set next_uid = ${high} + 1,
+                          highest_modseq = highest_modseq + ${step}
+                      where id = ${at->id}::uuid and next_uid <= ${low}
+                      returning ${low}::int8, highest_modseq, uid_validity`;
+
+    defer claim.release();
+
+    PGresult *claimed = ask(tx, conn, &claim);
+
+    if (claimed == NULL)
+      return NULL;
+
+    if (PQntuples(claimed) > 0) {
+      at->ownUids = true;
+      return claimed;
+    }
+
+    PQclear(claimed);
+  }
+
+  sql_t reserve = SQL`update mailboxes
+                      set next_uid = next_uid + ${count},
+                          highest_modseq = highest_modseq + ${step}
+                      where id = ${at->id}::uuid
+                      returning next_uid - ${count}, highest_modseq,
+                                uid_validity`;
+
+  defer reserve.release();
+
+  return ask(tx, conn, &reserve);
 }
 
 /**
@@ -968,140 +1026,89 @@ static int appendBody(tx_t *tx, PGconn *conn, void *raw) {
   append_t *at = raw;
   long count = (long)at->count;
   long now = (long)time(NULL);
-  long step = S3BOX_MODSEQ_STEP;
-  sql_t reserve = SQL`update mailboxes
-                      set next_uid = next_uid + ${count},
-                          highest_modseq = highest_modseq + ${step}
-                      where id = ${at->id}::uuid
-                      returning next_uid - ${count}, highest_modseq,
-                                uid_validity`;
-  columns_t c;
-  PGresult *result;
-  long first, modseq, missing;
-  int answer = -1;
 
-  /* the attempt before may have saved them already: then its first uid
-     holds the first message */
+  /* the attempt before may have saved them already */
   if (tx->unsure && at->firstUid != 0) {
 
-    long earlier = (long)at->firstUid;
-    const char *guid = at->messages[0].guid;
-    sql_t done = SQL`select count(*) from messages
-                     where mailbox_id = ${at->id}::uuid and uid = ${earlier}
-                       and guid = decode(${guid}, 'hex')`;
-    long there;
+    int saved = savedBefore(tx, conn, at);
 
-    if ((result = ask(tx, conn, &done)) == NULL)
-      return -1;
-
-    there = (long)number(result, 0, 0);
-    PQclear(result);
-
-    if (there > 0)
-      return 0;
+    if (saved != 0)
+      return saved > 0 ? 0 : -1;
   }
 
-  /* the uids asked for, if all ask and in order: taken when nothing at or
-     past the first of them has been given out */
-  at->ownUids = false;
-  {
-    bool asked = at->count > 0;
+  PGresult *reserved = reserveUids(tx, conn, at);
 
-    for (size_t i = 0; asked && i < at->count; ++i)
-      asked = at->messages[i].uid != 0 &&
-              (i == 0 || at->messages[i].uid > at->messages[i - 1].uid);
-
-    if (asked) {
-
-      long low = (long)at->messages[0].uid;
-      long high = (long)at->messages[at->count - 1].uid;
-      sql_t claim = SQL`update mailboxes
-                        set next_uid = ${high} + 1,
-                            highest_modseq = highest_modseq + ${step}
-                        where id = ${at->id}::uuid and next_uid <= ${low}
-                        returning ${low}::int8, highest_modseq, uid_validity`;
-
-      if ((result = ask(tx, conn, &claim)) == NULL)
-        return -1;
-
-      if (PQntuples(result) > 0)
-        at->ownUids = true;
-      else
-        PQclear(result);
-    }
-  }
-
-  if (!at->ownUids && (result = ask(tx, conn, &reserve)) == NULL)
+  if (reserved == NULL)
     return -1;
 
-  if (PQntuples(result) == 0) {
-    PQclear(result);
+  if (PQntuples(reserved) == 0) {
     failWith(tx->error, "", "ENOENT: the mailbox is gone");
     return -1;
   }
 
-  first = (long)number(result, 0, 0);
-  modseq = (long)number(result, 0, 1);
+  long first = (long)number(reserved, 0, 0);
+  long modseq = (long)number(reserved, 0, 1);
 
   /* IMAP's uids are 32 bits and never used twice: past the last one only
      a new uid_validity helps, which the janitor gives a mailbox long before
      (S3BOX_RENUMBER_AT). Should it not have, refuse - a uid that wrapped
      would be another message's. */
   if (first + count - 1 > (long)S3BOX_UID_MAX) {
-    PQclear(result);
     outOfUids(tx);
     return -1;
   }
 
   at->firstUid = (uint32_t)first;
-  at->uidValidity = (uint32_t)number(result, 0, 2);
-  PQclear(result);
+  at->uidValidity = (uint32_t)number(reserved, 0, 2);
+
+  columns_t c;
+
+  defer c.release();
 
   if (!columnsOf(at, &c)) {
     failWith(tx->error, "", "out of memory");
-    goto done;
+    return -1;
   }
 
-  {
-    bool own = at->ownUids;
-    sql_t rows = ROWS(&c);
-    sql_t check = SQL`select count(*) from (${&rows}) m
-                      where m.copy
-                        and not exists (select 1 from blobs b
-                                        where b.guid = decode(m.guid, 'hex'))`;
-    sql_t blobs = SQL`insert into blobs (guid, size, created_at)
-                      select decode(m.guid, 'hex'), m.size, ${now}
-                      from (${&rows}) m where not m.copy
-                      on conflict do nothing`;
-    sql_t messages = SQL`insert into messages
-                           (mailbox_id, uid, guid, flags, keywords, modseq,
-                            received_at, saved_at, size)
-                         select ${at->id}::uuid,
-                                case when ${own} then m.uid
-                                     else ${first} + m.n - 1 end,
-                                decode(m.guid, 'hex'), m.flags, m.keywords,
-                                ${modseq}, m.received, m.saved, m.size
-                         from (${&rows}) m`;
+  bool own = at->ownUids;
+  sql_t rows = ROWS(&c);
+  sql_t check = SQL`select count(*) from (${&rows}) m
+                    where m.copy
+                      and not exists (select 1 from blobs b
+                                      where b.guid = decode(m.guid, 'hex'))`;
+  sql_t blobs = SQL`insert into blobs (guid, size, created_at)
+                    select decode(m.guid, 'hex'), m.size, ${now}
+                    from (${&rows}) m where not m.copy
+                    on conflict do nothing`;
+  sql_t messages = SQL`insert into messages
+                         (mailbox_id, uid, guid, flags, keywords, modseq,
+                          received_at, saved_at, size)
+                       select ${at->id}::uuid,
+                              case when ${own} then m.uid
+                                   else ${first} + m.n - 1 end,
+                              decode(m.guid, 'hex'), m.flags, m.keywords,
+                              ${modseq}, m.received, m.saved, m.size
+                       from (${&rows}) m`;
 
-    if ((result = ask(tx, conn, &check)) == NULL)
-      goto done;
-    missing = (long)number(result, 0, 0);
-    PQclear(result);
+  defer rows.release();
+  defer check.release();
+  defer blobs.release();
+  defer messages.release();
 
-    if (missing > 0) {
-      failWith(tx->error, "", "ENOENT: the message copied is gone");
-      goto done;
-    }
+  PGresult *missing = ask(tx, conn, &check);
 
-    if (run(tx, conn, &blobs) < 0 || run(tx, conn, &messages) < 0)
-      goto done;
+  if (missing == NULL)
+    return -1;
+
+  if (number(missing, 0, 0) > 0) {
+    failWith(tx->error, "", "ENOENT: the message copied is gone");
+    return -1;
   }
 
-  answer = 0;
+  if (run(tx, conn, &blobs) < 0 || run(tx, conn, &messages) < 0)
+    return -1;
 
-done:
-  columnsFree(&c);
-  return answer;
+  return 0;
 }
 
 int s3boxDbAppend(const char *id, const s3boxDbNew_t *messages, size_t count,
@@ -1144,31 +1151,98 @@ static bool sameChange(const s3boxDbChange_t *a, const s3boxDbChange_t *b) {
            strcmp(a->keyword, b->keyword) == 0));
 }
 
+/** One change, to the messages whose uids `ranges` holds. */
+static int pushOne(tx_t *tx, PGconn *conn, const char *id,
+                   const s3boxDbChange_t *change, long modseq,
+                   const sql_t *ranges) {
+
+  match (change->kind) {
+
+  case S3BOX_CHANGE_FLAGS: {
+    long add = (long)change->addFlags;
+    long remove = (long)change->removeFlags;
+    sql_t query = SQL`update messages
+                      set flags = (flags | ${add}::int) & ~${remove}::int,
+                          modseq = ${modseq}
+                      from ${ranges}
+                      where mailbox_id = ${id}::uuid
+                        and uid = r.u
+                        and not expunged
+                        and flags <> ((flags | ${add}::int) & ~${remove}::int)`;
+    defer query.release();
+    return run(tx, conn, &query);
+  }
+
+  case S3BOX_CHANGE_KEYWORD_ADD: {
+    sql_t query = SQL`update messages
+                      set keywords = ltrim(keywords || ' ' ||
+                                           ${change->keyword}::text),
+                          modseq = ${modseq}
+                      from ${ranges}
+                      where mailbox_id = ${id}::uuid
+                        and uid = r.u
+                        and not expunged
+                        and not (${change->keyword}::text =
+                                 any (string_to_array(keywords, ' ')))`;
+    defer query.release();
+    return run(tx, conn, &query);
+  }
+
+  case S3BOX_CHANGE_KEYWORD_REMOVE: {
+    sql_t query = SQL`update messages
+                      set keywords = array_to_string(
+                            array_remove(string_to_array(keywords, ' '),
+                                         ${change->keyword}::text), ' '),
+                          modseq = ${modseq}
+                      from ${ranges}
+                      where mailbox_id = ${id}::uuid
+                        and uid = r.u
+                        and not expunged
+                        and ${change->keyword}::text =
+                            any (string_to_array(keywords, ' '))`;
+    defer query.release();
+    return run(tx, conn, &query);
+  }
+
+  case S3BOX_CHANGE_EXPUNGE: {
+    long now = (long)time(NULL);
+    sql_t query = SQL`update messages
+                      set expunged = true, modseq = ${modseq},
+                          expunged_at = ${now}
+                      from ${ranges}
+                      where mailbox_id = ${id}::uuid
+                        and uid = r.u
+                        and not expunged`;
+    defer query.release();
+    return run(tx, conn, &query);
+  }
+  }
+
+  return -1;
+}
+
 static int pushBody(tx_t *tx, PGconn *conn, void *raw) {
 
   push_t *at = raw;
   long step = S3BOX_MODSEQ_STEP;
-
-  at->modseq = 0;
+  bool expunged = false;
   sql_t next = SQL`update mailboxes set highest_modseq = highest_modseq + ${step}
                    where id = ${at->id}::uuid returning highest_modseq`;
-  PGresult *result;
-  long modseq;
-  bool expunged = false;
 
-  result = ask(tx, conn, &next);
+  defer next.release();
 
-  if (result == NULL)
+  at->modseq = 0;
+
+  PGresult *moved = ask(tx, conn, &next);
+
+  if (moved == NULL)
     return -1;
 
-  if (PQntuples(result) == 0) {
-    /* the mailbox went; its messages with it, so nothing is left to change */
-    PQclear(result);
+  /* the mailbox went; its messages with it, so nothing is left to change */
+  if (PQntuples(moved) == 0)
     return 0;
-  }
 
-  modseq = (long)number(result, 0, 0);
-  PQclear(result);
+  long modseq = (long)number(moved, 0, 0);
 
   /* changes in a row that differ only in their uids are one statement:
      their ranges go as two lists and come apart again in the database.
@@ -1176,96 +1250,33 @@ static int pushBody(tx_t *tx, PGconn *conn, void *raw) {
   for (size_t i = 0; i < at->count;) {
 
     const s3boxDbChange_t *change = &at->changes[i];
-    columnText_t uids = {0};
+    column_t uids;
     size_t end = i, n = 0;
-    int failed = 0;
+    bool fits = true;
 
-    while (end < at->count && sameChange(change, &at->changes[end])) {
+    defer uids.release();
+
+    for (; end < at->count && sameChange(change, &at->changes[end]); ++end)
       for (uint64_t uid = at->changes[end].uid1;
-           uid <= at->changes[end].uid2; ++uid)
-        columnNumber(&uids, n++, (long long)uid);
-      ++end;
-    }
+           fits && uid <= at->changes[end].uid2; ++uid)
+        fits = columnNumber(&uids, n++, (long long)uid);
 
-    if (uids.broke) {
-      free(uids.text);
+    if (!fits || !columnEnd(&uids)) {
       failWith(tx->error, "", "out of memory");
       return -1;
     }
 
     /* uids, not ranges: one lookup by key each */
-    const char *list = uids.text;
+    const char *list = uids.items;
     sql_t ranges = SQL`(select unnest(string_to_array(${list}, ','))::int8
                           as u) as r`;
 
-    switch (change->kind) {
+    defer ranges.release();
 
-    case S3BOX_CHANGE_FLAGS: {
-      long add = (long)change->addFlags;
-      long remove = (long)change->removeFlags;
-      sql_t query = SQL`update messages
-                        set flags = (flags | ${add}::int) & ~${remove}::int,
-                            modseq = ${modseq}
-                        from ${&ranges}
-                        where mailbox_id = ${at->id}::uuid
-                          and uid = r.u
-                          and not expunged
-                          and flags <> ((flags | ${add}::int) & ~${remove}::int)`;
-      failed = run(tx, conn, &query);
-      break;
-    }
-
-    case S3BOX_CHANGE_KEYWORD_ADD: {
-      sql_t query = SQL`update messages
-                        set keywords = ltrim(keywords || ' ' ||
-                                             ${change->keyword}::text),
-                            modseq = ${modseq}
-                        from ${&ranges}
-                        where mailbox_id = ${at->id}::uuid
-                          and uid = r.u
-                          and not expunged
-                          and not (${change->keyword}::text =
-                                   any (string_to_array(keywords, ' ')))`;
-      failed = run(tx, conn, &query);
-      break;
-    }
-
-    case S3BOX_CHANGE_KEYWORD_REMOVE: {
-      sql_t query = SQL`update messages
-                        set keywords = array_to_string(
-                              array_remove(string_to_array(keywords, ' '),
-                                           ${change->keyword}::text), ' '),
-                            modseq = ${modseq}
-                        from ${&ranges}
-                        where mailbox_id = ${at->id}::uuid
-                          and uid = r.u
-                          and not expunged
-                          and ${change->keyword}::text =
-                              any (string_to_array(keywords, ' '))`;
-      failed = run(tx, conn, &query);
-      break;
-    }
-
-    case S3BOX_CHANGE_EXPUNGE: {
-      long now = (long)time(NULL);
-      sql_t query = SQL`update messages
-                        set expunged = true, modseq = ${modseq},
-                            expunged_at = ${now}
-                        from ${&ranges}
-                        where mailbox_id = ${at->id}::uuid
-                          and uid = r.u
-                          and not expunged`;
-      failed = run(tx, conn, &query);
-      expunged = true;
-      break;
-    }
-    }
-
-    free(uids.text);
-
-    if (failed < 0)
+    if (pushOne(tx, conn, at->id, change, modseq, &ranges) < 0)
       return -1;
 
+    expunged = expunged || change->kind == S3BOX_CHANGE_EXPUNGE;
     i = end;
   }
 
@@ -1299,11 +1310,9 @@ static int purgeBody(tx_t *tx, PGconn *conn, void *raw) {
                     where blobs.guid = gone.guid
                     returning encode(blobs.guid, 'hex')`;
 
-  if (at->purged != NULL) {
-    PQclear(at->purged);
-    at->purged = NULL;
-  }
+  defer purge.release();
 
+  drop(&at->purged);
   at->purged = ask(tx, conn, &purge);
   return at->purged != NULL ? 0 : -1;
 }
@@ -1352,9 +1361,7 @@ int s3boxDbPush(const char *id, const s3boxDbChange_t *changes, size_t count,
      does no harm: a blob goes only with no live row left. Should this fail,
      the rows stay for the janitor - the push itself went through */
   if (expunged && inTask(purgeBody, &purge, error, "db purge") < 0) {
-    if (purge.purged != NULL)
-      PQclear(purge.purged);
-    purge.purged = NULL;
+    drop(&purge.purged);
     error->why[0] = '\0';
     error->state[0] = '\0';
   }
@@ -1383,28 +1390,23 @@ static int pullBody(tx_t *tx, PGconn *conn, void *raw) {
                      and modseq > ${at->since}
                      and (${at->since} > 0 or not expunged)
                    order by uid`;
-  PGresult *result;
 
-  if (at->rows != NULL) {
-    PQclear(at->rows);
-    at->rows = NULL;
-  }
+  defer box.release();
+  defer rows.release();
 
-  result = ask(tx, conn, &box);
+  drop(&at->rows);
 
-  if (result == NULL)
+  PGresult *mailbox = ask(tx, conn, &box);
+
+  if (mailbox == NULL)
     return -1;
 
-  at->gone = PQntuples(result) == 0;
-
-  if (!at->gone)
-    readMailbox(result, 0, at->mailbox);
-
-  PQclear(result);
+  at->gone = PQntuples(mailbox) == 0;
 
   if (at->gone)
     return 0;
 
+  readMailbox(mailbox, 0, at->mailbox);
   at->rows = ask(tx, conn, &rows);
   return at->rows != NULL ? 0 : -1;
 }
@@ -1417,8 +1419,7 @@ int s3boxDbPull(const char *id, uint64_t since, s3boxDbMailbox_t *mailbox,
   *rows = NULL;
 
   if (inTask(pullBody, &at, error, "db pull") < 0) {
-    if (at.rows != NULL)
-      PQclear(at.rows);
+    drop(&at.rows);
     return -1;
   }
 
@@ -1442,11 +1443,9 @@ static int dictGetBody(tx_t *tx, PGconn *conn, void *raw) {
   sql_t query = SQL`select value from dict
                     where owner = ${at->owner} and key = ${at->key}`;
 
-  if (at->rows != NULL) {
-    PQclear(at->rows);
-    at->rows = NULL;
-  }
+  defer query.release();
 
+  drop(&at->rows);
   at->rows = ask(tx, conn, &query);
   return at->rows != NULL ? 0 : -1;
 }
@@ -1457,8 +1456,7 @@ PGresult *s3boxDbDictGet(const char *owner, const char *key,
   dictRead_t at = {.owner = owner, .key = key};
 
   if (inTask(dictGetBody, &at, error, "db dict get") < 0) {
-    if (at.rows != NULL)
-      PQclear(at.rows);
+    drop(&at.rows);
     return NULL;
   }
 
@@ -1474,11 +1472,9 @@ static int dictIterBody(tx_t *tx, PGconn *conn, void *raw) {
                       and substr(key, 1, ${length}::int) = ${at->prefix}
                     order by key`;
 
-  if (at->rows != NULL) {
-    PQclear(at->rows);
-    at->rows = NULL;
-  }
+  defer query.release();
 
+  drop(&at->rows);
   at->rows = ask(tx, conn, &query);
   return at->rows != NULL ? 0 : -1;
 }
@@ -1489,8 +1485,7 @@ PGresult *s3boxDbDictIter(const char *owner, const char *prefix,
   dictRead_t at = {.owner = owner, .prefix = prefix};
 
   if (inTask(dictIterBody, &at, error, "db dict iterate") < 0) {
-    if (at.rows != NULL)
-      PQclear(at.rows);
+    drop(&at.rows);
     return NULL;
   }
 
@@ -1503,6 +1498,50 @@ typedef struct {
   bool notFound;
 } dictApply_t;
 
+/** One change of a dict commit: 1 if it found its key, 0 if not, -1. */
+static int dictOne(tx_t *tx, PGconn *conn, const s3boxDbDictChange_t *change) {
+
+  match (change->kind) {
+
+  case S3BOX_DICT_SET: {
+    sql_t query = SQL`insert into dict (owner, key, value)
+                      values (${change->owner}, ${change->key},
+                              ${change->value})
+                      on conflict (owner, key)
+                      do update set value = excluded.value`;
+    defer query.release();
+    return run(tx, conn, &query) < 0 ? -1 : 1;
+  }
+
+  case S3BOX_DICT_UNSET: {
+    sql_t query = SQL`delete from dict
+                      where owner = ${change->owner}
+                        and key = ${change->key}`;
+    defer query.release();
+    return run(tx, conn, &query) < 0 ? -1 : 1;
+  }
+
+  case S3BOX_DICT_INC: {
+    long diff = (long)change->diff;
+    sql_t query = SQL`update dict
+                      set value = (value::int8 + ${diff})::text
+                      where owner = ${change->owner}
+                        and key = ${change->key}
+                      returning 1`;
+    defer query.release();
+
+    PGresult *result = ask(tx, conn, &query);
+
+    if (result == NULL)
+      return -1;
+
+    return PQntuples(result) > 0;
+  }
+  }
+
+  return -1;
+}
+
 static int dictApplyBody(tx_t *tx, PGconn *conn, void *raw) {
 
   dictApply_t *at = raw;
@@ -1511,49 +1550,13 @@ static int dictApplyBody(tx_t *tx, PGconn *conn, void *raw) {
 
   for (size_t i = 0; i < at->count; ++i) {
 
-    const s3boxDbDictChange_t *change = &at->changes[i];
+    int found = dictOne(tx, conn, &at->changes[i]);
 
-    switch (change->kind) {
+    if (found < 0)
+      return -1;
 
-    case S3BOX_DICT_SET: {
-      sql_t query = SQL`insert into dict (owner, key, value)
-                        values (${change->owner}, ${change->key},
-                                ${change->value})
-                        on conflict (owner, key)
-                        do update set value = excluded.value`;
-      if (run(tx, conn, &query) < 0)
-        return -1;
-      break;
-    }
-
-    case S3BOX_DICT_UNSET: {
-      sql_t query = SQL`delete from dict
-                        where owner = ${change->owner}
-                          and key = ${change->key}`;
-      if (run(tx, conn, &query) < 0)
-        return -1;
-      break;
-    }
-
-    case S3BOX_DICT_INC: {
-      long diff = (long)change->diff;
-      sql_t query = SQL`update dict
-                        set value = (value::int8 + ${diff})::text
-                        where owner = ${change->owner}
-                          and key = ${change->key}
-                        returning 1`;
-      PGresult *result = ask(tx, conn, &query);
-
-      if (result == NULL)
-        return -1;
-
-      if (PQntuples(result) == 0)
-        at->notFound = true;
-
-      PQclear(result);
-      break;
-    }
-    }
+    if (found == 0)
+      at->notFound = true;
   }
 
   return 0;
@@ -1582,22 +1585,17 @@ typedef struct {
 static int aclGetBody(tx_t *tx, PGconn *conn, void *raw) {
 
   acl_t *at = raw;
+  sql_t query = at->name != NULL
+                    ? SQL`select name, content, version from acls
+                          where user_name = ${at->user}
+                            and name = ${at->name}`
+                    : SQL`select name, content, version from acls
+                          where user_name = ${at->user} order by name`;
 
-  if (at->rows != NULL) {
-    PQclear(at->rows);
-    at->rows = NULL;
-  }
+  defer query.release();
 
-  if (at->name != NULL) {
-    sql_t query = SQL`select name, content, version from acls
-                      where user_name = ${at->user} and name = ${at->name}`;
-    at->rows = ask(tx, conn, &query);
-  } else {
-    sql_t query = SQL`select name, content, version from acls
-                      where user_name = ${at->user} order by name`;
-    at->rows = ask(tx, conn, &query);
-  }
-
+  drop(&at->rows);
+  at->rows = ask(tx, conn, &query);
   return at->rows != NULL ? 0 : -1;
 }
 
@@ -1607,8 +1605,7 @@ PGresult *s3boxDbAcls(const char *user, const char *name,
   acl_t at = {.user = user, .name = name};
 
   if (inTask(aclGetBody, &at, error, "db acl") < 0) {
-    if (at.rows != NULL)
-      PQclear(at.rows);
+    drop(&at.rows);
     return NULL;
   }
 
@@ -1618,28 +1615,25 @@ PGresult *s3boxDbAcls(const char *user, const char *name,
 static int aclPutBody(tx_t *tx, PGconn *conn, void *raw) {
 
   acl_t *at = raw;
-  PGresult *result;
+  sql_t query = at->version == 0
+                    ? SQL`insert into acls (user_name, name, content, version)
+                          values (${at->user}, ${at->name}, ${at->content}, 1)
+                          on conflict do nothing
+                          returning 1`
+                    : SQL`update acls
+                          set content = ${at->content}, version = version + 1
+                          where user_name = ${at->user} and name = ${at->name}
+                            and version = ${at->version}
+                          returning 1`;
 
-  if (at->version == 0) {
-    sql_t query = SQL`insert into acls (user_name, name, content, version)
-                      values (${at->user}, ${at->name}, ${at->content}, 1)
-                      on conflict do nothing
-                      returning 1`;
-    result = ask(tx, conn, &query);
-  } else {
-    sql_t query = SQL`update acls
-                      set content = ${at->content}, version = version + 1
-                      where user_name = ${at->user} and name = ${at->name}
-                        and version = ${at->version}
-                      returning 1`;
-    result = ask(tx, conn, &query);
-  }
+  defer query.release();
+
+  PGresult *result = ask(tx, conn, &query);
 
   if (result == NULL)
     return -1;
 
   at->applied = PQntuples(result) > 0;
-  PQclear(result);
   return 0;
 }
 
