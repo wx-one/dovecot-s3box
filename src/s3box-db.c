@@ -214,9 +214,6 @@ static int transact(body_t body, void *context, s3boxDbError_t *error,
   sql_t rollback = SQL`ROLLBACK`;
   bool unsure = false;
 
-  defer begin.release();
-  defer commit.release();
-  defer rollback.release();
 
   for (int attempt = 0; attempt < RETRIES; ++attempt) {
 
@@ -360,7 +357,6 @@ static int lookupBody(tx_t *tx, PGconn *conn, void *raw) {
                           where user_name = ${at->user}
                             and name = ${at->name}`;
 
-  defer query.release();
 
   PGresult *result = ask(tx, conn, &query);
 
@@ -420,7 +416,6 @@ static int statusBody(tx_t *tx, PGconn *conn, void *raw) {
                           where user_name = ${at->user}
                             and name = ${at->name}`;
 
-  defer query.release();
 
   PGresult *result = ask(tx, conn, &query);
 
@@ -463,7 +458,6 @@ static int listBody(tx_t *tx, PGconn *conn, void *raw) {
                       and strpos(name, e'\x01') = 0
                     order by name`;
 
-  defer query.release();
 
   drop(&at->rows);
   at->rows = ask(tx, conn, &query);
@@ -490,7 +484,6 @@ static int subscriptionsBody(tx_t *tx, PGconn *conn, void *raw) {
   sql_t query = SQL`select name from subscriptions
                     where user_name = ${at->user} order by name`;
 
-  defer query.release();
 
   drop(&at->rows);
   at->rows = ask(tx, conn, &query);
@@ -525,7 +518,6 @@ static int subscribeBody(tx_t *tx, PGconn *conn, void *raw) {
                           where user_name = ${at->user}
                             and name = ${at->name}`;
 
-  defer query.release();
 
   return run(tx, conn, &query);
 }
@@ -562,7 +554,6 @@ static int createBody(tx_t *tx, PGconn *conn, void *raw) {
                                                   ${now}::int8) end
                     returning last`;
 
-  defer count.release();
 
   PGresult *counted = ask(tx, conn, &count);
 
@@ -578,7 +569,6 @@ static int createBody(tx_t *tx, PGconn *conn, void *raw) {
                     on conflict (user_name, name) do nothing
                     returning id`;
 
-  defer query.release();
 
   PGresult *made = ask(tx, conn, &query);
 
@@ -617,7 +607,6 @@ static int renameBody(tx_t *tx, PGconn *conn, void *raw) {
                            or substr(name, 1, ${keep}) =
                               ${at->from}::text || ${separator}::text)`;
 
-  defer query.release();
 
   return run(tx, conn, &query) < 0 ? -1 : 1;
 }
@@ -658,8 +647,6 @@ static int deleteBody(tx_t *tx, PGconn *conn, void *raw) {
                     returning encode(blobs.guid, 'hex')`;
   sql_t box = SQL`delete from mailboxes where id = ${at->id}::uuid`;
 
-  defer blobs.release();
-  defer box.release();
 
   drop(&at->purged);
   at->purged = ask(tx, conn, &blobs);
@@ -689,7 +676,6 @@ static int drainBody(tx_t *tx, PGconn *conn, void *raw) {
                                     and expunged
                                   limit ${limit})`;
 
-  defer query.release();
 
   PGresult *result = ask(tx, conn, &query);
 
@@ -740,7 +726,6 @@ static int updateBody(tx_t *tx, PGconn *conn, void *raw) {
                         highest_modseq = greatest(highest_modseq, ${modseq})
                     where id = ${at->id}::uuid`;
 
-  defer query.release();
 
   return run(tx, conn, &query);
 }
@@ -775,7 +760,6 @@ static int liftBody(tx_t *tx, PGconn *conn, void *raw) {
                   where id = ${at->id}::uuid
                   returning highest_modseq`;
 
-  defer box.release();
 
   PGresult *lifted = ask(tx, conn, &box);
 
@@ -789,7 +773,6 @@ static int liftBody(tx_t *tx, PGconn *conn, void *raw) {
   sql_t rows = SQL`update messages set modseq = ${modseq}
                    where mailbox_id = ${at->id}::uuid and not expunged`;
 
-  defer rows.release();
 
   return run(tx, conn, &rows);
 }
@@ -932,7 +915,6 @@ static int savedBefore(tx_t *tx, PGconn *conn, const append_t *at) {
                    where mailbox_id = ${at->id}::uuid and uid = ${earlier}
                      and guid = decode(${guid}, 'hex')`;
 
-  defer done.release();
 
   PGresult *result = ask(tx, conn, &done);
 
@@ -979,7 +961,6 @@ static PGresult *reserveUids(tx_t *tx, PGconn *conn, append_t *at) {
                       where id = ${at->id}::uuid and next_uid <= ${low}
                       returning ${low}::int8, highest_modseq, uid_validity`;
 
-    defer claim.release();
 
     PGresult *claimed = ask(tx, conn, &claim);
 
@@ -1001,7 +982,6 @@ static PGresult *reserveUids(tx_t *tx, PGconn *conn, append_t *at) {
                       returning next_uid - ${count}, highest_modseq,
                                 uid_validity`;
 
-  defer reserve.release();
 
   return ask(tx, conn, &reserve);
 }
@@ -1090,10 +1070,6 @@ static int appendBody(tx_t *tx, PGconn *conn, void *raw) {
                               ${modseq}, m.received, m.saved, m.size
                        from (${&rows}) m`;
 
-  defer rows.release();
-  defer check.release();
-  defer blobs.release();
-  defer messages.release();
 
   PGresult *missing = ask(tx, conn, &check);
 
@@ -1169,7 +1145,6 @@ static int pushOne(tx_t *tx, PGconn *conn, const char *id,
                         and uid = r.u
                         and not expunged
                         and flags <> ((flags | ${add}::int) & ~${remove}::int)`;
-    defer query.release();
     return run(tx, conn, &query);
   }
 
@@ -1184,7 +1159,6 @@ static int pushOne(tx_t *tx, PGconn *conn, const char *id,
                         and not expunged
                         and not (${change->keyword}::text =
                                  any (string_to_array(keywords, ' ')))`;
-    defer query.release();
     return run(tx, conn, &query);
   }
 
@@ -1200,7 +1174,6 @@ static int pushOne(tx_t *tx, PGconn *conn, const char *id,
                         and not expunged
                         and ${change->keyword}::text =
                             any (string_to_array(keywords, ' '))`;
-    defer query.release();
     return run(tx, conn, &query);
   }
 
@@ -1213,7 +1186,6 @@ static int pushOne(tx_t *tx, PGconn *conn, const char *id,
                       where mailbox_id = ${id}::uuid
                         and uid = r.u
                         and not expunged`;
-    defer query.release();
     return run(tx, conn, &query);
   }
   }
@@ -1229,7 +1201,6 @@ static int pushBody(tx_t *tx, PGconn *conn, void *raw) {
   sql_t next = SQL`update mailboxes set highest_modseq = highest_modseq + ${step}
                    where id = ${at->id}::uuid returning highest_modseq`;
 
-  defer next.release();
 
   at->modseq = 0;
 
@@ -1271,7 +1242,6 @@ static int pushBody(tx_t *tx, PGconn *conn, void *raw) {
     sql_t ranges = SQL`(select unnest(string_to_array(${list}, ','))::int8
                           as u) as r`;
 
-    defer ranges.release();
 
     if (pushOne(tx, conn, at->id, change, modseq, &ranges) < 0)
       return -1;
@@ -1310,7 +1280,6 @@ static int purgeBody(tx_t *tx, PGconn *conn, void *raw) {
                     where blobs.guid = gone.guid
                     returning encode(blobs.guid, 'hex')`;
 
-  defer purge.release();
 
   drop(&at->purged);
   at->purged = ask(tx, conn, &purge);
@@ -1391,8 +1360,6 @@ static int pullBody(tx_t *tx, PGconn *conn, void *raw) {
                      and (${at->since} > 0 or not expunged)
                    order by uid`;
 
-  defer box.release();
-  defer rows.release();
 
   drop(&at->rows);
 
@@ -1443,7 +1410,6 @@ static int dictGetBody(tx_t *tx, PGconn *conn, void *raw) {
   sql_t query = SQL`select value from dict
                     where owner = ${at->owner} and key = ${at->key}`;
 
-  defer query.release();
 
   drop(&at->rows);
   at->rows = ask(tx, conn, &query);
@@ -1472,7 +1438,6 @@ static int dictIterBody(tx_t *tx, PGconn *conn, void *raw) {
                       and substr(key, 1, ${length}::int) = ${at->prefix}
                     order by key`;
 
-  defer query.release();
 
   drop(&at->rows);
   at->rows = ask(tx, conn, &query);
@@ -1509,7 +1474,6 @@ static int dictOne(tx_t *tx, PGconn *conn, const s3boxDbDictChange_t *change) {
                               ${change->value})
                       on conflict (owner, key)
                       do update set value = excluded.value`;
-    defer query.release();
     return run(tx, conn, &query) < 0 ? -1 : 1;
   }
 
@@ -1517,7 +1481,6 @@ static int dictOne(tx_t *tx, PGconn *conn, const s3boxDbDictChange_t *change) {
     sql_t query = SQL`delete from dict
                       where owner = ${change->owner}
                         and key = ${change->key}`;
-    defer query.release();
     return run(tx, conn, &query) < 0 ? -1 : 1;
   }
 
@@ -1528,7 +1491,6 @@ static int dictOne(tx_t *tx, PGconn *conn, const s3boxDbDictChange_t *change) {
                       where owner = ${change->owner}
                         and key = ${change->key}
                       returning 1`;
-    defer query.release();
 
     PGresult *result = ask(tx, conn, &query);
 
@@ -1592,7 +1554,6 @@ static int aclGetBody(tx_t *tx, PGconn *conn, void *raw) {
                     : SQL`select name, content, version from acls
                           where user_name = ${at->user} order by name`;
 
-  defer query.release();
 
   drop(&at->rows);
   at->rows = ask(tx, conn, &query);
@@ -1626,7 +1587,6 @@ static int aclPutBody(tx_t *tx, PGconn *conn, void *raw) {
                             and version = ${at->version}
                           returning 1`;
 
-  defer query.release();
 
   PGresult *result = ask(tx, conn, &query);
 

@@ -180,7 +180,6 @@ static void bury(digger_t *d, const grave_t *grave) {
                     select (select count(*) from gone),
                            (select count(*) from marked)`;
 
-  defer query.release();
 
   PGresult *result = ask(d->conn, &query, &d->failed);
 
@@ -272,7 +271,6 @@ static void tombstones(PGconn *conn, pool_t *pool, janitor_t *j) {
   if (j->dryRun) {
     sql_t query = SQL`select count(*) from messages
                       where expunged and expunged_at < ${cut}`;
-    defer query.release();
     PGresult *result = ask(conn, &query, &j->failed);
     if (result != NULL)
       j->tombstones = count(result, 0);
@@ -285,7 +283,6 @@ static void tombstones(PGconn *conn, pool_t *pool, janitor_t *j) {
                          limit ${batch}) t
                    order by mailbox_id, uid`;
 
-  defer find.release();
 
   for (;;) {
 
@@ -376,7 +373,6 @@ static void blobs(PGconn *conn, s3_t *store, janitor_t *j) {
                                  limit ${batch})
                           returning encode(guid, 'hex')`;
 
-  defer query.release();
 
   for (;;) {
 
@@ -431,7 +427,6 @@ static void settleObjects(PGconn *conn, s3_t *store, const guids_t *guids,
                                    from unnest(string_to_array(
                                      ${text}, ',')) as x)`;
 
-  defer query.release();
 
   PGresult *result = ask(conn, &query, &j->failed);
 
@@ -552,7 +547,6 @@ static void snapshots(PGconn *conn, s3_t *store, janitor_t *j) {
       sql_t query = SQL`select count(*) from mailboxes
                         where id = ${id}::uuid`;
 
-      defer query.release();
 
       PGresult *result = ask(conn, &query, &j->failed);
 
@@ -614,7 +608,6 @@ static int renumberIn(PGconn *conn, const char *id, const char **state) {
                                greatest(uid_validity + 1, ${now}),
                                highest_modseq + ${step}`;
 
-  defer retire.release();
 
   PGresult *retired = inTx(conn, &retire, state);
 
@@ -635,7 +628,6 @@ static int renumberIn(PGconn *conn, const char *id, const char **state) {
                            ${validity}, 1, ${modseq}, ${now})
                    returning id::text`;
 
-  defer make.release();
 
   PGresult *made = inTx(conn, &make, state);
 
@@ -668,10 +660,6 @@ static int renumberIn(PGconn *conn, const char *id, const char **state) {
       where key like 'priv/' || replace(${id}::text, '-', '') || '/%'
          or key like 'shared/' || replace(${id}::text, '-', '') || '/%'`;
 
-  defer live.release();
-  defer copy.release();
-  defer next.release();
-  defer attributes.release();
 
   PGresult *counted = inTx(conn, &live, state);
 
@@ -753,8 +741,6 @@ static void removeRetired(PGconn *conn, const char *id, janitor_t *j) {
                                   limit ${batch})`;
   sql_t drop = SQL`delete from mailboxes where id = ${id}::uuid`;
 
-  defer drain.release();
-  defer drop.release();
 
   long removed;
 
@@ -781,8 +767,6 @@ static void renumber(PGconn *conn, janitor_t *j) {
   sql_t retired = SQL`select id::text from mailboxes
                       where strpos(name, e'\x01retired\x01') > 0`;
 
-  defer due.release();
-  defer retired.release();
 
   PGresult *rows = ask(conn, &due, &j->failed);
 

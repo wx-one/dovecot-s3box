@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.3
+
+### Changes
+
+- Built with metalang 9466413. A query is released by the compiler at the end of the block that
+  holds it, also one picked by a condition and one nested into another, instead of by a release
+  written beside each of them; nothing changes in what the programs do.
+
 ## 0.1.2
 
 ### Fixes

@@ -473,7 +473,6 @@ static bool askModseqs(notify_t *n, seens_t *now, size_t from, size_t count) {
   sql_t query = SQL`select id::text, highest_modseq from mailboxes
                     where id = any(string_to_array(${ids}, ',')::uuid[])`;
 
-  defer query.release();
 
   PGresult *rows = conn.ask(&query);
 
