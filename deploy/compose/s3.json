@@ -1,0 +1,11 @@
+{
+  "identities": [
+    {
+      "name": "s3box",
+      "credentials": [
+        {"accessKey": "s3box", "secretKey": "s3box-demo-secret"}
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

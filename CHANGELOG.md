@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- `deploy/compose`: a whole mail system to try out with one `docker compose up` - two Dovecot
+  hosts on s3box behind a load balancer, PostgreSQL, SeaweedFS as the S3 store, Postfix as MX
+  and for submission, Roundcube as webmail.
+- A quick start in the README, and the documentation in `docs/`: a step-by-step setup
+  (`setup.md`), every setting and command (`configuration.md`), upgrades, moving users,
+  failures and backups (`operations.md`), and how it works inside (`design.md`).
+- `deploy/kubernetes.yaml` and the examples use the image of 0.1.3.
+
 ## 0.1.3
 
 ### Changes

@@ -1,0 +1,186 @@
+# A whole mail system with dovecot-s3box, to try out:
+#
+#   webmail (Roundcube)  ──►  load balancer  ──►  Dovecot 1   Dovecot 2
+#   MX / submission (Postfix)  ── LMTP ──────────►    │           │
+#                                                     ├─ PostgreSQL: the mail state
+#                                                     └─ SeaweedFS (S3): the messages
+#
+#   cd deploy/compose && docker compose up -d --build
+#
+# Webmail on http://127.0.0.1:8080, users alice@example.test and
+# bob@example.test, the password is the part before the @. README.md here
+# has the ports and what to try. For trying out only: no TLS, passwords in
+# plain text, keys in this directory, all ports bound to 127.0.0.1.
+#
+#   docker compose down -v      # stop, and remove all mail
+
+name: s3box-demo
+
+x-image: &image ghcr.io/wx-one/dovecot-s3box:0.1.3
+
+x-dovecot: &dovecot
+  image: *image
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+    bucket: {condition: service_completed_successfully}
+  ulimits:
+    nofile: 65536
+  restart: unless-stopped
+
+x-notify: &notify
+  image: *image
+  # every host's notify finds the others under the name notify
+  command:
+    - /usr/local/bin/s3box-notify
+    - --dir=/run/s3box-notify
+    - --port=24250
+    - --peers=notify:24250
+    - --secret-file=/etc/s3box-notify/secret
+  user: "5000:5000"
+  environment:
+    S3BOX_DB: host=postgres dbname=s3box user=postgres sslmode=disable
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+  restart: unless-stopped
+
+services:
+  # ------------------------------------------------------------ storage
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: s3box
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -U, postgres, -d, s3box]
+      interval: 2s
+      retries: 30
+    restart: unless-stopped
+
+  s3:
+    image: chrislusf/seaweedfs:4.59
+    command: server -dir=/data -s3 -s3.config=/etc/seaweedfs/s3.json
+    volumes:
+      - s3:/data
+      - ./s3.json:/etc/seaweedfs/s3.json:ro
+    restart: unless-stopped
+
+  # the bucket mail, once SeaweedFS answers
+  bucket:
+    image: chrislusf/seaweedfs:4.59
+    entrypoint: [/bin/sh, -c]
+    command:
+      - |
+        for i in $$(seq 90); do
+          list=$$(echo 's3.bucket.list' | weed shell -master=s3:9333 2>/dev/null)
+          case "$$list" in *'  mail'*) exit 0 ;; esac
+          echo 's3.bucket.create -name mail' | weed shell -master=s3:9333 > /dev/null 2>&1
+          sleep 1
+        done
+        echo 'the bucket could not be created' >&2; exit 1
+    depends_on: [s3]
+
+  # the schema, before any Dovecot starts
+  migrate:
+    image: *image
+    command: [/usr/local/bin/s3box-migrate, up]
+    environment:
+      DATABASE_URL: postgresql://postgres@postgres:5432/s3box?sslmode=disable
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  # ------------------------------------------------------------- Dovecot
+  dovecot1:
+    <<: *dovecot
+    hostname: dovecot1
+    networks:
+      default: {aliases: [dovecot]}
+    ports:
+      - 127.0.0.1:1144:143
+    volumes:
+      - ./dovecot.conf:/etc/dovecot/dovecot.conf:ro
+      - ./users:/etc/dovecot/users:ro
+      - notify1:/run/s3box-notify
+  notify1:
+    <<: *notify
+    networks:
+      default: {aliases: [notify]}
+    volumes:
+      - notify1:/run/s3box-notify
+      - ./notify-secret:/etc/s3box-notify/secret:ro
+
+  dovecot2:
+    <<: *dovecot
+    hostname: dovecot2
+    networks:
+      default: {aliases: [dovecot]}
+    ports:
+      - 127.0.0.1:1145:143
+    volumes:
+      - ./dovecot.conf:/etc/dovecot/dovecot.conf:ro
+      - ./users:/etc/dovecot/users:ro
+      - notify2:/run/s3box-notify
+  notify2:
+    <<: *notify
+    networks:
+      default: {aliases: [notify]}
+    volumes:
+      - notify2:/run/s3box-notify
+      - ./notify-secret:/etc/s3box-notify/secret:ro
+
+  # ------------------------------------------------- in front of Dovecot
+  lb:
+    image: haproxy:3.2
+    volumes:
+      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - 127.0.0.1:1143:143
+    depends_on: [dovecot1, dovecot2]
+    restart: unless-stopped
+
+  mx:
+    build: ./mx
+    hostname: mx.example.test
+    ports:
+      - 127.0.0.1:2525:25
+      - 127.0.0.1:1587:587
+    depends_on: [dovecot1, dovecot2]
+    restart: unless-stopped
+
+  webmail:
+    image: roundcube/roundcubemail:1.6.22-apache
+    environment:
+      ROUNDCUBEMAIL_DEFAULT_HOST: lb
+      ROUNDCUBEMAIL_DEFAULT_PORT: 143
+      ROUNDCUBEMAIL_SMTP_SERVER: mx
+      ROUNDCUBEMAIL_SMTP_PORT: 587
+      ROUNDCUBEMAIL_DB_TYPE: sqlite
+      ROUNDCUBEMAIL_SKIN: elastic
+    volumes:
+      - webmail:/var/roundcube/db
+    ports:
+      - 127.0.0.1:8080:80
+    depends_on: [lb, mx]
+    restart: unless-stopped
+
+  # ------------------------------------------------------------- janitor
+  # what s3box leaves on purpose, cleaned up; in real use from cron, here
+  # by hand: docker compose run --rm janitor
+  janitor:
+    image: *image
+    profiles: [tools]
+    command: [/usr/local/bin/s3box-janitor]
+    environment:
+      S3BOX_DB: host=postgres dbname=s3box user=postgres sslmode=disable
+      S3BOX_S3_URL: http://s3:8333
+      S3BOX_S3_BUCKET: mail
+      S3BOX_S3_ACCESS_KEY: s3box
+      S3BOX_S3_SECRET_KEY: s3box-demo-secret
+
+volumes:
+  postgres:
+  s3:
+  notify1:
+  notify2:
+  webmail:
