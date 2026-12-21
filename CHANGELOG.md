@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.5
+
+### Changes
+
+- arm64: the image `ghcr.io/wx-one/dovecot-s3box` is one image for amd64 and arm64, and every
+  release has a tarball for each. Both are built and tested natively, the test suites on
+  CockroachDB and PostgreSQL included, on a runner of their own architecture.
+- Built with metalang 946da7c (amd64 and arm64) and meta-db-migrate 0.8.1.
+- `deploy/kubernetes.yaml`, `deploy/compose` and the documentation use the image of 0.1.5.
+
 ## 0.1.4
 
 ### Fixes

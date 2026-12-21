@@ -89,7 +89,8 @@ The pieces, each a step in **[docs/setup.md](docs/setup.md)**:
    migrations and one for Dovecot.
 2. **A bucket** in any S3 store, and a key for it.
 3. **The schema**: `s3box-migrate up`.
-4. **Dovecot 2.4 with s3box** – the image `ghcr.io/wx-one/dovecot-s3box`,
+4. **Dovecot 2.4 with s3box** – the image `ghcr.io/wx-one/dovecot-s3box`
+   (amd64 and arm64),
    or the plugins built for your Dovecot – with the same configuration on
    every host.
 5. **s3box-notify** beside every Dovecot, so IDLE hears of other hosts'

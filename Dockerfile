@@ -4,12 +4,13 @@
 #   docker build -t dovecot-s3box .
 #
 # meta, the language s3box is written in, comes from the image wxone/meta,
-# pinned by digest (ci/meta-image; see NOTICE). meta-db-migrate, which builds
+# pinned by digest (ci/meta-image; see NOTICE). Both amd64 and arm64: build
+# on either, natively. meta-db-migrate, which builds
 # s3box-migrate, from its release on GitHub (ci/dbm.sh).
 # Dovecot is built from source, with the options it is developed against: a
 # plugin is only loaded by the Dovecot it was built for.
 
-ARG META_IMAGE=wxone/meta:82d7577@sha256:32c93a08e39770177de57c507b200cbeaa0edd8fe49b9ab9a76fb0ff70df495e
+ARG META_IMAGE=wxone/meta:946da7c@sha256:eccc889d94c9be896e10e739a045d98957424ea8e24ce1e807f5a7eb0e6f60a0
 ARG UBUNTU=ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
 ARG DOVECOT_VERSION=2.4.5
 

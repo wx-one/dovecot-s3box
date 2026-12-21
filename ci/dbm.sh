@@ -11,9 +11,15 @@
 # The release is built on Ubuntu 24.04 (glibc 2.39), as is everything here.
 set -eu
 
-VERSION=v0.8.0
-SHA256=f3eeefe1985baed2a49d8d53e4693b533f98a292fdef301bdd2c76166195b259
-NAME=meta-db-migrate-$VERSION-linux-x86_64-glibc2.39.tar.gz
+VERSION=v0.8.1
+# one release per architecture, the one this runs on
+ARCH=$(uname -m)
+case $ARCH in
+  x86_64) SHA256=a091e8987a5a83f2938a332051f4bf2729237c121b138403838315f311d94289 ;;
+  aarch64) SHA256=5b2d7e82c00ecbc96d4fa7e536908a08871d30b1536e961447329a7ca668e735 ;;
+  *) echo "meta-db-migrate has no release for $ARCH" >&2; exit 1 ;;
+esac
+NAME=meta-db-migrate-$VERSION-linux-$ARCH-glibc2.39.tar.gz
 URL=https://github.com/db-migrate/meta-db-migrate/releases/download/$VERSION/$NAME
 
 dir=${1:-/opt/dbm}

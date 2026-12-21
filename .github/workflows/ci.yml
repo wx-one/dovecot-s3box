@@ -40,10 +40,17 @@ env:
 
 jobs:
   test:
-    name: Build and test
+    name: Build and test (${{ matrix.arch }})
     # metalang lowers against the headers of the compiler its image was built
-    # with: ubuntu:24.04, so the runner is ubuntu-24.04 and uses its gcc
-    runs-on: ubuntu-24.04
+    # with: ubuntu:24.04, so the runner is ubuntu-24.04 and uses its gcc. Each
+    # architecture natively, on a runner of its own
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -76,7 +83,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .deps/dovecot
-          key: dovecot-${{ runner.os }}-${{ env.DOVECOT_VERSION }}
+          key: dovecot-${{ runner.os }}-${{ runner.arch }}-${{ env.DOVECOT_VERSION }}
 
       - name: Build Dovecot
         if: steps.dovecot.outputs.cache-hit != 'true'
@@ -130,8 +137,14 @@ jobs:
           docker logs dms3-pg 2>&1 | tail -50 || true
 
   image:
-    name: Image
-    runs-on: ubuntu-24.04
+    name: Image (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0

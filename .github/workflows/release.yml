@@ -2,13 +2,17 @@
 #
 #   validate  the tag is v<major>.<minor>.<patch> and its commit is on main
 #   ci        the whole of ci.yml: build, the test suites, the image
-#   image     ghcr.io/wx-one/dovecot-s3box:<version>, and :latest when it is
-#             the highest version tagged; the release tarball (the Dovecot
-#             modules, s3box-notify, s3box-janitor, s3box-migrate, licences)
-#             taken from that image, with its SHA-256, and CycloneDX 1.6 SBOMs
-#             of the release and of the image (ci/sbom.sh). The image is
-#             signed with cosign (keyless, the workflow's OIDC identity) and
-#             carries a build provenance and an SBOM attestation in the registry
+#   image     per architecture (amd64, arm64), each natively on a runner of
+#             its own: the image, pushed as <version>-<arch>; the release
+#             tarball (the Dovecot modules, s3box-notify, s3box-janitor,
+#             s3box-migrate, licences) taken from that image, with its
+#             SHA-256, and CycloneDX 1.6 SBOMs of the release and of the image
+#             (ci/sbom.sh); a build provenance and an SBOM attestation of the
+#             image in the registry
+#   manifest  ghcr.io/wx-one/dovecot-s3box:<version>, and :latest when it is
+#             the highest version tagged: one image for both architectures,
+#             signed with cosign (keyless, the workflow's OIDC identity),
+#             with a build provenance attestation
 #   release   a GitHub release for the tag with all of that attached and the
 #             image named by its digest
 #
@@ -16,8 +20,6 @@
 # rules gate every push. GITHUB_TOKEN is all it needs.
 #
 # Actions are pinned by commit; Dependabot (github-actions) proposes updates.
-#
-# The image is linux/amd64 only: the metalang compiler image is amd64 only.
 
 name: Release
 
@@ -82,28 +84,31 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   image:
-    name: Image
+    name: Image (${{ matrix.arch }})
     needs: [validate, ci]
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
     environment: ${{ needs.validate.outputs.push == 'true' && 'release' || '' }}
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-    outputs:
-      digest: ${{ steps.push.outputs.digest }}
     env:
       VERSION: ${{ needs.validate.outputs.version }}
       PUSH: ${{ needs.validate.outputs.push }}
-      LATEST: ${{ needs.validate.outputs.latest }}
+      ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
       - name: Version
-        run: echo "RELEASE=dovecot-s3box-$VERSION-linux-amd64" >>"$GITHUB_ENV"
+        run: echo "RELEASE=dovecot-s3box-$VERSION-linux-$ARCH" >>"$GITHUB_ENV"
 
       - name: Build the image
         run: |
@@ -144,18 +149,12 @@ jobs:
         run: |
           set -euo pipefail
           docker login ghcr.io -u "$ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
-          tags=("$VERSION")
-          [ "$LATEST" = true ] && tags+=(latest)
-          for tag in "${tags[@]}"; do
-            docker tag dovecot-s3box:ci "$IMAGE:$tag"
-            docker push -q "$IMAGE:$tag"
-          done
-          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$VERSION")
+          docker tag dovecot-s3box:ci "$IMAGE:$VERSION-$ARCH"
+          docker push -q "$IMAGE:$VERSION-$ARCH"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$VERSION-$ARCH")
           digest=${ref#*@}
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for $IMAGE:$VERSION"; exit 1; }
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for $IMAGE:$VERSION-$ARCH"; exit 1; }
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
-          echo "$IMAGE@$digest" > "out/$RELEASE.image-digest"
-          cat "out/$RELEASE.image-digest"
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         if: env.PUSH == 'true'
@@ -172,27 +171,71 @@ jobs:
           sbom-path: out/${{ env.RELEASE }}.image.cdx.json
           push-to-registry: true
 
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-        if: env.PUSH == 'true'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.arch }}
+          path: out/*
 
-      # keyless: the certificate names this workflow and the tag;
+  manifest:
+    name: Image for both architectures
+    if: needs.validate.outputs.push == 'true'
+    needs: [validate, image]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      LATEST: ${{ needs.validate.outputs.latest }}
+    steps:
+      - name: One image of both
+        id: index
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          docker login ghcr.io -u "$ACTOR" --password-stdin <<< "$GITHUB_TOKEN"
+          tags=(-t "$IMAGE:$VERSION")
+          [ "$LATEST" = true ] && tags+=(-t "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" \
+            "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest for $IMAGE:$VERSION"; exit 1; }
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          mkdir -p out
+          echo "$IMAGE@$digest" > out/image-digest
+          cat out/image-digest
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true
+
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+
+      # keyless: the certificate names this workflow and the tag; --recursive
+      # signs the image of each architecture as well;
       # cosign verify --certificate-identity-regexp '^https://github.com/wx-one/dovecot-s3box/.github/workflows/release.yml@refs/tags/v' \
       #   --certificate-oidc-issuer https://token.actions.githubusercontent.com ghcr.io/wx-one/dovecot-s3box@<digest>
       - name: Sign the image
-        if: env.PUSH == 'true'
         env:
-          DIGEST: ${{ steps.push.outputs.digest }}
-        run: cosign sign --yes "$IMAGE@$DIGEST"
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: cosign sign --yes --recursive "$IMAGE@$DIGEST"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release
+          name: release-image
           path: out/*
 
   release:
     name: GitHub release
     if: needs.validate.outputs.push == 'true'
-    needs: [validate, image]
+    needs: [validate, manifest]
     runs-on: ubuntu-24.04
     environment: release
     permissions:
@@ -204,7 +247,8 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release
+          pattern: release-*
+          merge-multiple: true
           path: out
 
       - name: Create the release
@@ -215,13 +259,13 @@ jobs:
           LATEST: ${{ needs.validate.outputs.latest }}
         run: |
           set -euo pipefail
-          image=$(cat out/*.image-digest)
+          image=$(cat out/image-digest)
           also="\`:$VERSION\`"
           [ "$LATEST" = true ] && also="$also and \`:latest\`"
           {
             echo "## Image"
             echo
-            echo "\`$image\` (also $also): Dovecot $(sed -n 's/^ARG DOVECOT_VERSION=//p' Dockerfile) with s3box, s3box-notify, s3box-janitor and s3box-migrate, on Ubuntu 24.04. What is in it: \`.image.cdx.json\` (CycloneDX 1.6)."
+            echo "\`$image\` (also $also): Dovecot $(sed -n 's/^ARG DOVECOT_VERSION=//p' Dockerfile) with s3box, s3box-notify, s3box-janitor and s3box-migrate, on Ubuntu 24.04, for amd64 and arm64. What is in it: \`.image.cdx.json\` (CycloneDX 1.6)."
             echo
             echo "Signed with cosign (keyless) and with build provenance and SBOM attestations in the registry:"
             echo
@@ -232,14 +276,14 @@ jobs:
             echo
             echo "## Binaries"
             echo
-            echo "\`dovecot-s3box-*-linux-amd64.tar.gz\`: the Dovecot modules (\`lib20_s3box_plugin.so\`, \`libfs_s3.so\`, \`settings/\`) for exactly the Dovecot of the image, built on Ubuntu 24.04 (glibc 2.39), and \`s3box-notify\`, \`s3box-janitor\`, \`s3box-migrate\`, with the licences. SHA-256 in the \`.sha256\` file, SBOM (CycloneDX 1.6) in \`.cdx.json\`."
+            echo "\`dovecot-s3box-*-linux-amd64.tar.gz\` and \`-linux-arm64.tar.gz\`: the Dovecot modules (\`lib20_s3box_plugin.so\`, \`libfs_s3.so\`, \`settings/\`) for exactly the Dovecot of the image, built on Ubuntu 24.04 (glibc 2.39), and \`s3box-notify\`, \`s3box-janitor\`, \`s3box-migrate\`, with the licences. SHA-256 in the \`.sha256\` file, SBOM (CycloneDX 1.6) in \`.cdx.json\`."
             echo
             echo "## Changes"
             echo
             # the section of this version in CHANGELOG.md
             awk -v v="## $VERSION" '$0 == v {on=1; next} /^## / {on=0} on' CHANGELOG.md
           } > notes.md
-          rm out/*.image-digest
+          rm out/image-digest
           gh release create "$TAG" out/* \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
