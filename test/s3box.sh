@@ -613,6 +613,21 @@ expect "STATUS on c, a host new to INBOX, counts like a" \
   "$(ond c "mailbox status" "messages unseen uidnext" INBOX)"
 expect "and builds no index for it" 0 "$(log_has c 'index rebuilt')"
 
+# STATUS of INBOX before anything made it, a client's first command on a
+# user's first login: INBOX is always there, so STATUS makes it
+nuser="$user-new"
+mkdir -p "$root/n/run" "$root/n/state"
+sed -e "s#$root/a/#$root/n/#g" "$root/a.conf" > "$root/n.conf"
+expect "STATUS of INBOX of a user nothing made yet" 0 \
+  "$(USER=$nuser HOME="$root/n" "$DOVECOT/bin/doveadm" -c "$root/n.conf" \
+    mailbox status --no-userdb-lookup messages INBOX | sed 's/.*=//')"
+expect "and INBOX is there then" "INBOX" \
+  "$(USER=$nuser HOME="$root/n" "$DOVECOT/bin/doveadm" -c "$root/n.conf" \
+    mailbox list --no-userdb-lookup)"
+expect "STATUS of a mailbox that is not there still says so" "" \
+  "$(USER=$nuser HOME="$root/n" "$DOVECOT/bin/doveadm" -c "$root/n.conf" \
+    mailbox status --no-userdb-lookup messages Nothing 2> /dev/null)"
+
 # a delivery on c goes to the database, without loading the mailbox first
 before=$(on a "mailbox status" messages INBOX | sed 's/.*=//')
 message "delivered on c" | ond c save -m INBOX

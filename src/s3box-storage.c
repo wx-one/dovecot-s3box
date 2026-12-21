@@ -324,6 +324,12 @@ static int s3box_mailbox_get_status(struct mailbox *box,
     return -1;
   }
 
+  /* not made yet, and Dovecot makes it when it is opened: INBOX, and the
+     mailboxes with auto = create or subscribe. A client's first STATUS on
+     a user's first login comes before anything opened them */
+  if (ret == 0 && mailbox_is_autocreated(box))
+    return index_storage_get_status(box, items, status_r);
+
   if (ret == 0) {
     mail_storage_set_error(box->storage, MAIL_ERROR_NOTFOUND,
                            T_MAIL_ERR_MAILBOX_NOT_FOUND(box->vname));

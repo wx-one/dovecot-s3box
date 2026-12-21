@@ -104,7 +104,7 @@ It is in the image and in `build/` when you build yourself:
 ```
 docker run --rm \
   -e DATABASE_URL='postgresql://s3box_migrate:...@db.example.com:5432/s3box?sslmode=verify-full' \
-  ghcr.io/wx-one/dovecot-s3box:0.1.3 s3box-migrate up
+  ghcr.io/wx-one/dovecot-s3box:0.1.4 s3box-migrate up
 ```
 
 For CockroachDB the URL is the same with its host and port (26257). Run it
@@ -231,7 +231,7 @@ With the image, the configuration comes from outside – mount it at
 docker run -d --name dovecot \
   -v /srv/dovecot:/etc/dovecot:ro -v s3box-notify:/run/s3box-notify \
   -p 143:143 -p 993:993 -p 24:24 \
-  ghcr.io/wx-one/dovecot-s3box:0.1.3
+  ghcr.io/wx-one/dovecot-s3box:0.1.4
 ```
 
 ## 5. s3box-notify
@@ -329,7 +329,7 @@ in the bucket. `s3box-janitor` removes them. Run it once a day, on one
 machine:
 
 ```
-17 3 * * *  docker run --rm --env-file /etc/s3box/janitor.env ghcr.io/wx-one/dovecot-s3box:0.1.3 s3box-janitor
+17 3 * * *  docker run --rm --env-file /etc/s3box/janitor.env ghcr.io/wx-one/dovecot-s3box:0.1.4 s3box-janitor
 ```
 
 with `/etc/s3box/janitor.env`:

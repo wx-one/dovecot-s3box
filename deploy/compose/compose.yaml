@@ -16,7 +16,7 @@
 
 name: s3box-demo
 
-x-image: &image ghcr.io/wx-one/dovecot-s3box:0.1.3
+x-image: &image ghcr.io/wx-one/dovecot-s3box:0.1.4
 
 x-dovecot: &dovecot
   image: *image

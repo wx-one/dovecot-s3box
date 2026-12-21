@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.1.4
+
+### Fixes
+
+- STATUS of INBOX, or of a mailbox with `auto = create` or `subscribe`, before anything made it
+  makes it, as opening it does, instead of answering that it does not exist. STATUS of a mailbox
+  not open comes from the database, and that skipped the making: a client whose first command on
+  a user's first login is STATUS INBOX - Roundcube - got "Mailbox doesn't exist".
 
 ### Documentation
 
@@ -10,7 +17,7 @@
 - A quick start in the README, and the documentation in `docs/`: a step-by-step setup
   (`setup.md`), every setting and command (`configuration.md`), upgrades, moving users,
   failures and backups (`operations.md`), and how it works inside (`design.md`).
-- `deploy/kubernetes.yaml` and the examples use the image of 0.1.3.
+- `deploy/kubernetes.yaml` and the examples use the image of 0.1.4.
 
 ## 0.1.3
 
